@@ -1,0 +1,7 @@
+build/
+traces/
+__pycache__/
+*.exe
+*.dxf
+boardmaker settings.json
+machine.txt

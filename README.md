@@ -1,0 +1,96 @@
+# Board maker for the Makera Z1
+
+Plans a board for the Makera Z1 CNC: arranges your SVG parts on a workpiece, picks bed holes for the screws or clamps,
+adds tabs, and saves one SVG or a Makera Studio project (`.mks`). It can also turn a finished job into a "laser trace",
+which follows the cutter's path with the probe's laser pointer so you can see where it will cut.
+
+![The board layout tab](screenshot.png)
+
+**Unofficial, and use at your own risk.** This isn't made or supported by Makera. The `.mks` format was worked out by
+looking at saved projects, so a Makera Studio update could break it. Check every project in Makera Studio, and keep a
+hand near the stop button the first time you run a trace. It was made for a Z1 with the standard MDF bed; the commands
+in a trace come from the Z1's firmware and may do something else on other machines.
+
+## Getting it
+Windows: download `boardmaker.exe` from this repository's Releases page. Or run it from source with Python 3.12 or newer:
+
+    pip install -r requirements.txt
+    python boardmaker.py
+
+`build.ps1` makes the exe. Settings and the parts list are kept in `boardmaker settings.json`, next to the program.
+
+## Board layout
+1. Open an `.mks` project cut from the same material. It fills in the workpiece size, cutter and tabs, and saving an
+   `.mks` later copies its material, tools, depths and speeds. (An `.nc` only fills in the size and cutter.)
+2. Set the workpiece size and add SVG parts, with a quantity and tabs for each. Files can be dragged in.
+3. **Arrange**, then save an SVG or an `.mks`.
+
+- Holding the workpiece down comes first, then fitting every part, then leaving the biggest strip uncut, with no cut
+  far from a screw or clamp.
+- Between two parts it leaves two cutter widths plus "Material left between cuts": the strip the tabs hold on to.
+  Tabs go on straight edges with solid material behind them.
+- Blue holes in the picture can be used, grey ones can't. The purple circle is the tool setter; parts stay off it.
+  A workpiece big enough to cover it is taken to have a 1" square cut out of that corner ("Tool setter cut-out").
+  An `.mks` can only hold a rectangular workpiece, so Makera Studio doesn't show the cut-out.
+- The orange dashed line is as far as the centre of the cutter can go. Parts stay far enough inside it to be cut
+  all the way round, so a 200 mm workpiece can't be used right up to its right-hand edge.
+- An SVG with several separate outlines counts as several pieces. Text has to be converted to paths first.
+
+Zero is the anchor (the inside corner of the front-left L-bracket) in the SVG: the page's bottom-left corner. In the
+`.mks` it is the workpiece's front-left corner, the same place unless "Corner, from the anchor" isn't 0, 0.
+In Makera Studio the toolpaths of a saved `.mks` still have to be calculated: one 2D Pocket for the shapes inside
+parts, one 2D Contour with tabs for the outlines. Screw holes are there as shapes, with no toolpath.
+
+## Laser trace
+Turns a job (`.nc`, or an `.mks` with calculated toolpaths) into an `.nc` that follows the cutter's path with the
+probe laser. `makeprobe.bat` does the same without a window: run it for the newest job Makera Studio exported, or drag
+`.nc` files onto it; those traces go in `traces\`. Options are listed at the top of `makeprobe.py`.
+
+In the window, click a path or drag a rectangle to leave paths out. Dragging down the screen takes only paths fully
+inside the rectangle; dragging up also takes the ones it touches.
+
+The laser follows the centre of the cutter, so the cut reaches half the cutter's diameter further out.
+Each line is traced once, however many depth passes it has, and the laser is off between cuts.
+
+## How the Z1 does it
+From Makera's firmware source (github.com/MakeraInc/MakeraZ1Firmware) and a "scan margins" log:
+
+- `T0 M6` loads and calibrates the probe; it does nothing if tool 0 is already loaded. It ends with the laser off.
+- `M494.1` laser on, `M494.2` off. `M494.0` (what scan margins uses) is also on, but starts a 300 s timer that
+  switches it off. If that timer is already running from a margin scan, it still fires, so the trace
+  re-sends `M494.1` as it goes.
+- The laser commands act at once, without waiting for queued moves, hence the `M400` before them.
+- `M490.1` is the wait used for manual tool changes, ended by a short press of the main button. It doesn't hold
+  up a playing file by itself; the `M495 X Y P1` ("go to path origin") after it does.
+- `M600` (pause) is no use here: the main button does nothing in that state, only Resume in the software.
+- `G53 G0 Z-3` is the clearance height from the machine's config. X/Y maximum is 1200 mm/min.
+
+Not supported (it stops with an error): 4th axis jobs, G91, canned drill cycles, jobs that set their own origin.
+
+## The bed
+Hole positions are in `shapes.py` (`Z1_BED`), in mm from the anchor. 36 holes have an M5 thread underneath and can take
+screws; 3 of those hold the L-brackets. The tool setter is at 181, 181. The positions were measured from a community
+CAD drawing of the bed, so check them against your own machine before relying on them. On the author's Z1
+the plate is 206 mm square with its front-left corner at -15, -15, the bottom left dowel hole is at 5, 5, and the soft
+limits are -10, -10 to 189, 192.
+
+If yours differ, press **Machine…** to enter an origin offset (it moves the plate, holes and L-brackets) and your soft
+limits. They're saved in `machine.txt` next to the program, which can also be edited by hand while it's closed.
+
+## .mks files
+A zip of `makera` (empty), `makera.prj` (JSON: stock, tools, toolpath settings, tabs), `prjImg.png` (thumbnail) and
+`makera.bin` (the shapes). `mks.py` reads and writes them. In `makera.bin`, strings and blocks start with a u32 length:
+
+- `"scene_v3"`, u32 number of coordinate systems, those nodes, then `"group"`, u32 0.
+- Node: name, id, 4x4 f32 matrix, u32 type (1 = mesh), u32 children, u32 flags, (top nodes only) u32 toolpaths,
+  18 bytes, the mesh if it is one, then the children.
+- Mesh: u32 1, then blocks for positions, normals, uv, one more, and indices; 5 zero bytes; material; 6 x f32 colour;
+  u32 0. Outlines are pairs of points, one pair per line. Toolpaths have an extra block and are the same kind of pairs.
+- A toolpath with `emPathState` 0 and an empty `gcodemeshuuidmap` counts as not calculated yet.
+
+## Libraries
+The exe includes Python, NumPy, SciPy and Qt for Python (PySide6, used under the LGPL). `build.ps1` rebuilds it with
+other versions of them.
+
+## Licence
+MIT; see `LICENSE`.

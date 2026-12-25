@@ -1,0 +1,1099 @@
+"""Board maker: arranges parts on a workpiece for the Makera Z1, and makes laser traces of its jobs."""
+import json
+import math
+import os
+import re
+import sys
+
+import numpy as np
+from PySide6.QtCore import QBuffer, QPointF, QRectF, Qt, QThread, Signal
+from PySide6.QtGui import QColor, QImage, QPainter, QPainterPath, QPen, QPixmap, QPolygonF, QTransform
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
+                               QDoubleSpinBox, QFileDialog, QFormLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QMainWindow, QMessageBox,
+                               QPushButton, QScrollArea, QSpinBox, QSplitter, QTableWidget, QTableWidgetItem, QTabWidget,
+                               QVBoxLayout, QWidget)
+
+import layout
+import makeprobe
+import mks
+import shapes
+
+FROZEN = getattr(sys, "frozen", False)
+PROGRAM = sys.executable if FROZEN else os.path.abspath(__file__)
+HERE = os.path.dirname(PROGRAM)
+SETTINGS_FILE = os.path.join(HERE, "boardmaker settings.json")
+MACHINE_FILE = os.path.join(HERE, "machine.txt")
+ANGLES = {"Quarter turns": range(0, 360, 90), "Half turns only (keeps grain)": (0, 180), "Don't turn": (0,),
+          "Every 15° (slower)": range(0, 360, 15)}
+ERRORS = (shapes.ShapeError, mks.MksError, makeprobe.JobError, OSError)
+CLICK_REACH = 9        # pixels from a laser path that still count as on it
+SAME_PATH = 0.2        # mm; depth passes this close together are picked as one
+COLUMNS = ["Part", "Quantity", "Tabs", "Tab width", "Tab height"]
+
+
+class Search(QThread):
+    better = Signal(object, int, float)
+    finished_with = Signal(object, int)
+    failed = Signal(str)
+
+    def __init__(self, bed, jobs, settings, parent):
+        super().__init__(parent)
+        self.bed, self.jobs, self.settings, self.stopping = bed, jobs, settings, False
+
+    def run(self):
+        seen = [None, 0]
+
+        def progress(best, tries, done):
+            seen[1] = tries
+            self.better.emit(best if best is not seen[0] else None, tries, done)
+            seen[0] = best
+        try:
+            result = layout.Planner(self.bed, self.jobs, self.settings).run(progress, lambda: self.stopping)
+            self.finished_with.emit(result, seen[1])
+        except Exception as e:             # shown to the user, rather than a search that never ends
+            self.failed.emit(f"{type(e).__name__}: {e}")
+
+
+class View(QWidget):
+    """The picture of the board. Everything is drawn in mm from the workpiece's front-left corner."""
+    hole_clicked = Signal(int)
+    picked = Signal()                    # the choice of laser paths changed
+
+    def __init__(self, bed):
+        super().__init__()
+        self.bed = bed
+        self.settings, self.layout, self.trace, self.stock = None, None, None, None
+        self.tracing = False
+        self.low, self.high = np.zeros(2), np.ones(2) * 200          # what's in view; set when drawing
+        self.zoom, self.pan, self.drag = 1.0, QPointF(0, 0), None
+        self.box_from = self.box_to = None        # the selection rectangle's corners, while the button is down
+        self.show_paths(None, None, False)
+        self.setMouseTracking(True)
+        self.setMinimumSize(300, 300)
+
+    def area(self):
+        """What has to be in view: (low corner, high corner)."""
+        if self.tracing:
+            pts = [(0, 0), self.stock or (0, 0)]
+            for kind, value in self.trace or []:
+                pts += value if kind == "path" else [value] if kind == "hole" else []
+            pts = np.array(pts, float)
+            return pts.min(0), np.maximum(pts.max(0), pts.min(0) + 10)
+        s = self.settings
+        low = np.subtract(self.bed.low, s.offset)
+        high = np.subtract(self.bed.high, s.offset)
+        return np.minimum(low, 0), np.maximum(high, (s.width, s.height))
+
+    def scale(self):
+        size = self.high - self.low
+        return min((self.width() - 30) / size[0], (self.height() - 30) / size[1]) * self.zoom
+
+    def to_screen(self, p):
+        mid, k = (self.low + self.high) / 2, self.scale()
+        return QPointF(self.width() / 2 + self.pan.x() + (p[0] - mid[0]) * k,
+                       self.height() / 2 + self.pan.y() - (p[1] - mid[1]) * k)
+
+    def to_mm(self, q):
+        mid, k = (self.low + self.high) / 2, self.scale()
+        return ((q.x() - self.width() / 2 - self.pan.x()) / k + mid[0],
+                -(q.y() - self.height() / 2 - self.pan.y()) / k + mid[1])
+
+    def hole_at(self, q):
+        if self.tracing:
+            return None
+        p = np.add(self.to_mm(q), self.settings.offset)
+        far = [math.dist(p, h) for h in self.bed.screws]
+        i = int(np.argmin(far))
+        return i if far[i] < max(5, 8 / self.scale()) else None
+
+    def reset(self):
+        self.zoom, self.pan = 1.0, QPointF(0, 0)
+        self.update()
+
+    def wheelEvent(self, e):
+        before = self.to_mm(e.position())
+        self.zoom = min(max(self.zoom * 1.2 ** (e.angleDelta().y() / 120), 0.5), 40)
+        self.pan += e.position() - self.to_screen(before)
+        self.update()
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.MiddleButton:
+            self.drag = e.position()
+        elif e.button() == Qt.LeftButton and self.tracing:
+            self.box_from = self.box_to = e.position()
+            self.point_at(e.position())
+        elif e.button() == Qt.LeftButton:
+            hole = self.hole_at(e.position())
+            if hole is not None:
+                self.hole_clicked.emit(hole)
+
+    def mouseMoveEvent(self, e):
+        if self.drag is not None:
+            self.pan += e.position() - self.drag
+            self.drag = e.position()
+            self.update()
+        elif self.tracing:
+            self.point_at(e.position())
+        else:
+            self.setCursor(Qt.ArrowCursor if self.hole_at(e.position()) is None else Qt.PointingHandCursor)
+
+    def mouseReleaseEvent(self, e):
+        if e.button() == Qt.MiddleButton:
+            self.drag = None
+        elif e.button() == Qt.LeftButton and self.box_from is not None:
+            self.point_at(e.position())
+            hit, self.box_from, self.box_to = self.hot, None, None
+            if hit:
+                self.off = self.off - hit if hit & self.off else self.off | hit
+                self.picked.emit()
+            self.point_at(e.position())
+            self.update()
+
+    def mouseDoubleClickEvent(self, e):
+        if e.button() == Qt.MiddleButton:
+            self.reset()
+        else:
+            self.mousePressEvent(e)
+
+    def leaveEvent(self, _):
+        if self.box_from is None and self.hot:
+            self.hot = set()
+            self.update()
+
+    # ------------------------------------------------------------ picking laser paths
+
+    def show_paths(self, trace, stock, keep_choice):
+        """Show a planned trace. The paths in `off` (by their place in the list) are left out of the laser trace."""
+        old = [self.bounds[i] for i in self.off] if keep_choice else []
+        self.trace, self.stock, self.hot, self.off = trace, stock, set(), set()
+        self.box_from = self.box_to = self.painted = None
+        self.shapes, self.bounds, starts, ends, owners = {}, {}, [], [], []
+        for i, (kind, value) in enumerate(trace or []):
+            if kind == "name":
+                continue
+            pts = np.array(value, float).reshape(-1, 2)
+            if len(pts) > 1:
+                self.shapes[i] = QPolygonF([QPointF(*p) for p in pts])
+            else:
+                self.shapes[i] = QPointF(*pts[0])
+                pts = np.vstack([pts, pts])
+            self.bounds[i] = np.concatenate([pts.min(0), pts.max(0)])
+            starts.append(pts[:-1])
+            ends.append(pts[1:])
+            owners.append(np.full(len(pts) - 1, i))
+        self.lines = (np.vstack(starts), np.vstack(ends), np.concatenate(owners)) if starts else None
+        if old:
+            self.off = {i for i, b in self.bounds.items() if any(np.abs(b - o).max() < SAME_PATH for o in old)}
+        self.update()
+
+    def path_at(self, q):
+        """The path nearest the mouse, if it's close enough, with any other depth passes over the same line."""
+        a, b, owner = self.lines
+        p, d = np.array(self.to_mm(q)), b - a
+        t = np.clip(((p - a) * d).sum(1) / np.maximum((d * d).sum(1), 1e-12), 0, 1)
+        far = np.hypot(*(a + t[:, None] * d - p).T)
+        k = int(far.argmin())
+        if far[k] * self.scale() > CLICK_REACH:
+            return set()
+        near = self.bounds[int(owner[k])]
+        return {i for i, o in self.bounds.items() if np.abs(o - near).max() < SAME_PATH}
+
+    def boxing(self):
+        """Whether the mouse has been dragged far enough to be laying out a rectangle, not clicking."""
+        return self.box_from is not None and (self.box_to - self.box_from).manhattanLength() > 6
+
+    def whole_only(self):
+        """Dragging down the screen takes only what's fully inside; dragging up also takes what it touches."""
+        return self.box_from.y() < self.box_to.y()
+
+    def paths_in_box(self):
+        corners = np.array([self.to_mm(self.box_from), self.to_mm(self.box_to)])
+        low, high = corners.min(0), corners.max(0)
+        if self.whole_only():
+            return {i for i, b in self.bounds.items() if np.all(b[:2] >= low) and np.all(b[2:] <= high)}
+        a, b, owner = self.lines
+        d = np.where(np.abs(b - a) < 1e-9, 1e-9, b - a)
+        t = np.sort(np.stack([(low - a) / d, (high - a) / d]), axis=0)      # when each line enters and leaves
+        touching = np.maximum(t[0].max(1), 0) <= np.minimum(t[1].min(1), 1)
+        return {int(i) for i in np.unique(owner[touching])}
+
+    def point_at(self, q):
+        """The mouse moved over the laser paths: work out what a click or the rectangle would change."""
+        if self.box_from is not None:
+            self.box_to = q
+        hot = set() if not self.lines else self.paths_in_box() if self.boxing() else self.path_at(q)
+        self.setCursor(Qt.PointingHandCursor if hot and not self.boxing() else Qt.ArrowCursor)
+        if hot != self.hot or self.box_from is not None:
+            self.hot = hot
+            self.update()
+
+    # ------------------------------------------------------------ drawing
+
+    def paintEvent(self, _):
+        self.low, self.high = self.area()
+        g = QPainter(self)
+        g.setRenderHint(QPainter.Antialiasing)
+        g.fillRect(self.rect(), QColor("#24272b"))
+        if self.tracing:
+            self.draw_trace(g)
+        elif self.settings:
+            self.draw_board(g)
+
+    def box(self, x0, y0, x1, y1):
+        return QRectF(self.to_screen((x0, y1)), self.to_screen((x1, y0)))
+
+    def circle(self, g, p, r):
+        g.drawEllipse(self.to_screen(p), r * self.scale(), r * self.scale())
+
+    def outline(self, path, points):
+        path.addPolygon(QPolygonF([self.to_screen(p) for p in points]))
+        path.closeSubpath()
+
+    def draw_trace(self, g):
+        if self.trace is None:
+            g.setPen(QColor("#c0c4c8"))
+            g.drawText(self.rect(), Qt.AlignCenter, "Open a job (.nc), or a project (.mks) with calculated toolpaths")
+            return
+        if self.stock:
+            g.setPen(QPen(QColor("#777"), 1))
+            g.setBrush(QColor("#d9c7a3"))
+            g.drawRect(self.box(0, 0, *self.stock))
+        # The paths are kept as a picture, since a big job is too slow to redraw at every move of the mouse.
+        ratio = self.devicePixelRatioF()
+        now = (self.size(), ratio, self.zoom, self.pan.toTuple(), frozenset(self.off))
+        if self.painted is None or self.painted[0] != now:
+            picture = QPixmap(self.size() * ratio)
+            picture.setDevicePixelRatio(ratio)
+            picture.fill(Qt.transparent)
+            with QPainter(picture) as p:
+                p.setRenderHint(QPainter.Antialiasing)
+                self.draw_paths(p, self.off, QPen(QColor("#8b8576"), 1, Qt.DashLine))
+                self.draw_paths(p, self.shapes.keys() - self.off, QPen(QColor("#d01818"), 1.6))
+            self.painted = (now, picture)
+        g.drawPixmap(0, 0, self.painted[1])
+        self.draw_paths(g, self.hot, QPen(QColor("#1070ff"), 4))
+        if self.boxing():
+            colour = QColor("#1070ff" if self.whole_only() else "#109040")
+            g.setPen(QPen(colour, 1.5, Qt.SolidLine if self.whole_only() else Qt.DashLine))
+            colour.setAlpha(35)
+            g.setBrush(colour)
+            g.drawRect(QRectF(self.box_from, self.box_to).normalized())
+        g.setPen(QPen(QColor("#2060d0"), 2))
+        o = self.to_screen((0, 0))
+        g.drawLine(o + QPointF(-8, 0), o + QPointF(8, 0))
+        g.drawLine(o + QPointF(0, -8), o + QPointF(0, 8))
+
+    def draw_paths(self, g, which, pen):
+        k, o = self.scale(), self.to_screen((0, 0))
+        pen.setCosmetic(True)
+        g.save()
+        g.setTransform(QTransform(k, 0, 0, -k, o.x(), o.y()), True)
+        g.setPen(pen)
+        g.setBrush(Qt.NoBrush)
+        for i in which:
+            if isinstance(self.shapes[i], QPointF):
+                g.drawEllipse(self.shapes[i], 4 / k, 4 / k)
+            else:
+                g.drawPolyline(self.shapes[i])
+        g.restore()
+
+    def draw_board(self, g):
+        s, bed, k = self.settings, self.bed, self.scale()
+        at = lambda p: np.subtract(p, s.offset)
+        g.setPen(Qt.NoPen)
+        g.setBrush(QColor("#5b4a38"))
+        g.drawRect(self.box(*at(bed.low), *at(bed.high)))
+        g.setBrush(QColor("#d9c7a3"))
+        g.drawPolygon(QPolygonF([self.to_screen(p) for p in layout.board_outline(bed, s)]))
+        if bed.brackets_fit(s.offset):
+            w, arm = bed.BRACKET_WIDTH, bed.BRACKET_LENGTH - bed.BRACKET_WIDTH
+            on_bed = lambda x, y: at(np.add((x, y), bed.corner))
+            g.setBrush(QColor("#8d949c"))
+            g.drawRect(self.box(*on_bed(-w, -w), *on_bed(0, arm)))
+            g.drawRect(self.box(*on_bed(-w, -w), *on_bed(arm, 0)))
+
+        spots = layout.hold_spots(bed, s)
+        for i, hole in enumerate(bed.screws):
+            usable = i in spots
+            g.setBrush(Qt.NoBrush)
+            g.setPen(QPen(QColor("#3a6fb5" if usable else "#9a8f80"), 1.2))
+            self.circle(g, at(hole), 2.75)
+            if i in s.must:
+                g.setPen(QPen(QColor("#1f9d3f"), 2.5))
+                self.circle(g, at(hole), s.head / 2 + 1)
+            elif i in s.never:
+                g.setPen(QPen(QColor("#c02020"), 2))
+                for d in ((4, 4), (4, -4)):
+                    g.drawLine(self.to_screen(at(hole) - d), self.to_screen(at(hole) + d))
+        g.setPen(QPen(QColor("#a030c0"), 1.5))
+        g.setBrush(QColor(160, 48, 192, 60))
+        self.circle(g, at(bed.setter[:2]), bed.setter[2])
+        g.setPen(QPen(QColor("#e08020"), 1.2, Qt.DashLine))
+        g.setBrush(Qt.NoBrush)
+        g.drawRect(self.box(*at(bed.travel[0]), *at(bed.travel[1])))
+
+        result = self.layout
+        if not result:
+            return
+        for p in result.placed:
+            m = p.matrix
+            path = QPainterPath()
+            self.outline(path, p.outline)
+            for c in p.job.part.inner:
+                self.outline(path, shapes.apply(m, c.points))
+            colour = QColor(mks.COLOURS[p.job.source % len(mks.COLOURS)])
+            g.setPen(QPen(colour.darker(150), 1.4))
+            colour.setAlpha(150)
+            g.setBrush(colour)
+            g.drawPath(path)
+            g.setBrush(Qt.NoBrush)
+            for c in p.job.part.lines:
+                g.drawPolyline(QPolygonF([self.to_screen(q) for q in shapes.apply(m, c.points)]))
+            g.setPen(QPen(QColor("#108030"), max(4, 0.45 * s.tool * k), Qt.SolidLine, Qt.FlatCap))
+            for x, y, a, b in p.tabs:
+                d = np.subtract(b, a) / max(math.dist(a, b), 1e-9) * p.job.tabs[1] / 2
+                g.drawLine(self.to_screen(np.subtract((x, y), d)), self.to_screen(np.add((x, y), d)))
+        for bolt, press in result.hold_spots.values():
+            if s.clamps:
+                g.setPen(QPen(QColor(60, 60, 60, 220), max(3, s.head * k), Qt.SolidLine, Qt.RoundCap))
+                g.drawLine(self.to_screen(bolt), self.to_screen(press))
+            g.setPen(QPen(QColor("#222"), 1.5))
+            g.setBrush(QColor("#c9ced4"))
+            self.circle(g, bolt, 5 if s.clamps else s.head / 2)
+            g.setBrush(QColor("#222"))
+            self.circle(g, bolt, 2)
+
+
+def number(low, high, value, suffix=" mm", step=1.0, places=2):
+    box = QDoubleSpinBox()
+    box.setDecimals(places)
+    box.setRange(low, high)
+    box.setSingleStep(step)
+    box.setSuffix(suffix)
+    box.setValue(value)
+    return box
+
+
+def whole(low, high, value, suffix=""):
+    box = QSpinBox()
+    box.setRange(low, high)
+    box.setSuffix(suffix)
+    box.setValue(value)
+    return box
+
+
+def pair(a, text, b):
+    row = QHBoxLayout()
+    row.addWidget(a, 1)
+    row.addWidget(QLabel(text))
+    row.addWidget(b, 1)
+    return row
+
+
+class MachineDialog(QDialog):
+    """Asks for the numbers that can differ from one machine to another."""
+
+    def __init__(self, parent, offset, travel):
+        super().__init__(parent)
+        self.setWindowTitle(f"Machine - {os.path.basename(PROGRAM)}")
+        form = QFormLayout(self)
+        self.boxes = [number(-500, 500, v) for v in (*offset, *travel[0], *travel[1])]
+        note = QLabel("The offset moves the bed plate, its holes and the L-brackets in the picture. Leave it at 0 if the "
+                      "centre of the bottom left dowel hole is at 5, 5 from your anchor. The soft limits are how far the "
+                      "centre of the cutter can go, measured from the anchor.")
+        note.setWordWrap(True)
+        form.addRow(note)
+        for i, name in enumerate(("Origin offset, X, Y", "Soft limit, lower left", "Soft limit, upper right")):
+            form.addRow(name, pair(self.boxes[2 * i], ",", self.boxes[2 * i + 1]))
+        self.problem = QLabel()
+        form.addRow(self.problem)
+        self.buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel | QDialogButtonBox.RestoreDefaults)
+        self.buttons.accepted.connect(self.accept)
+        self.buttons.rejected.connect(self.reject)
+        self.buttons.button(QDialogButtonBox.RestoreDefaults).clicked.connect(self.defaults)
+        form.addRow(self.buttons)
+        for box in self.boxes:
+            box.valueChanged.connect(self.check)
+        self.check()
+
+    def values(self):
+        v = [b.value() for b in self.boxes]
+        return (v[0], v[1]), ((v[2], v[3]), (v[4], v[5]))
+
+    def defaults(self):
+        low, high = shapes.Z1_BED.travel
+        for box, value in zip(self.boxes, (0, 0, *low, *high)):
+            box.setValue(value)
+
+    def check(self):
+        _, (low, high) = self.values()
+        good = low[0] < high[0] and low[1] < high[1]
+        self.problem.setText("" if good else "⚠ The lower left limit has to be less than the upper right one.")
+        self.buttons.button(QDialogButtonBox.Ok).setEnabled(good)
+
+
+class Window(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle(f"Board maker - {os.path.basename(PROGRAM)}")
+        self.setAcceptDrops(True)
+        self.machine, self.machine_problem = ((0, 0), shapes.Z1_BED.travel), ""
+        try:
+            self.machine = shapes.read_machine(MACHINE_FILE)
+        except (shapes.ShapeError, OSError) as e:
+            self.machine_problem = f"{os.path.basename(MACHINE_FILE)}: {e}. Using the usual numbers instead."
+        self.bed = shapes.Z1_BED.adjusted(*self.machine)
+        self.parts = []                  # one per table row: {"path", "parts"}
+        self.template = None             # the .mks that material and cut settings come from
+        self.job = None                  # (name, header, items) being laser traced
+        self.must, self.never = set(), set()
+        self.search, self.layout, self.stale = None, None, False
+        self.tab_defaults = (6, 5.0, 1.4)
+        self.folder = os.path.expanduser("~/Documents")
+        self.loading = True
+
+        self.view = View(self.bed)
+        self.view.hole_clicked.connect(self.cycle_hole)
+        self.view.picked.connect(self.report_trace)
+        self.traced_job = None           # the job the view's paths came from
+        self.actions = self.board_actions()
+        self.pages = QTabWidget()
+        self.pages.addTab(self.board_page(), "Board layout")
+        self.pages.addTab(self.trace_page(), "Laser trace")
+        self.pages.currentChanged.connect(self.page_changed)
+        open_button = QPushButton("Open project or job (.mks, .nc)…")
+        open_button.clicked.connect(self.ask_open)
+        self.opened = QLabel("Or drag files onto this window. An .mks supplies the material, cutter and cut settings.")
+        self.opened.setWordWrap(True)
+        side = QWidget()
+        column = QVBoxLayout(side)
+        column.addWidget(open_button)
+        column.addWidget(self.opened)
+        column.addWidget(self.pages, 1)
+        split = QSplitter()
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll.setWidget(side)
+        scroll.setMinimumWidth(side.minimumSizeHint().width() + 20)
+        right = QWidget()
+        column = QVBoxLayout(right)
+        column.setContentsMargins(0, 0, 0, 0)
+        column.addWidget(self.view, 1)
+        column.addWidget(self.actions)
+        split.addWidget(scroll)
+        split.addWidget(right)
+        split.setStretchFactor(1, 1)
+        split.setSizes([470, 800])
+        self.setCentralWidget(split)
+        self.resize(1270, 860)
+        self.load_settings()
+        self.loading = False
+        self.changed()
+
+    # ------------------------------------------------------------ building the pages
+
+    def board_page(self):
+        page = QWidget()
+        column = QVBoxLayout(page)
+
+        self.width_box, self.height_box = number(10, 400, 200), number(10, 400, 200)
+        self.x_box, self.y_box = number(-15, 200, 0), number(-15, 200, 0)
+        group = QGroupBox("Workpiece")
+        form = QFormLayout(group)
+        form.addRow("Size, X by Y", pair(self.width_box, "by", self.height_box))
+        form.addRow("Corner, from the anchor", pair(self.x_box, ",", self.y_box))
+        self.notch_box = number(0, 100, 25.4)
+        self.notch_box.setToolTip("Size of the square cut out of the back-right corner. Only counts when the "
+                                  "workpiece would cover the tool setter. 0 = no cut-out.")
+        form.addRow("Tool setter cut-out", self.notch_box)
+        button = QPushButton("Machine…")
+        button.setToolTip("The origin offset and soft limits, if your machine's aren't the usual ones")
+        button.clicked.connect(self.ask_machine)
+        form.addRow(button)
+        column.addWidget(group)
+
+        group = QGroupBox("Parts")
+        box = QVBoxLayout(group)
+        self.table = QTableWidget(0, len(COLUMNS))
+        self.table.setHorizontalHeaderLabels(COLUMNS)
+        self.table.verticalHeader().hide()
+        self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        head = self.table.horizontalHeader()
+        head.setSectionResizeMode(QHeaderView.ResizeToContents)
+        head.setSectionResizeMode(0, QHeaderView.Stretch)
+        self.table.setMinimumHeight(170)
+        box.addWidget(self.table)
+        row = QHBoxLayout()
+        for text, action in (("Add SVG files…", self.ask_parts), ("Remove", self.remove_parts)):
+            button = QPushButton(text)
+            button.clicked.connect(action)
+            row.addWidget(button)
+        box.addLayout(row)
+        column.addWidget(group, 1)
+
+        group = QGroupBox("Spacing")
+        form = QFormLayout(group)
+        self.tool_box, self.web_box = number(0.1, 20, 3.175, places=3, step=0.1), number(0, 50, 3, step=0.5)
+        self.edge_box = number(0, 50, 3, step=0.5)
+        self.angle_box = QComboBox()
+        self.angle_box.addItems(ANGLES)
+        self.web_box.setToolTip("Width of the strip left standing between two parts after the cutter has gone round "
+                                "both. The tabs hold on to it.")
+        self.edge_box.setToolTip("Width left standing between a cut and the edge of the workpiece.")
+        form.addRow("Cutter diameter", self.tool_box)
+        form.addRow("Material left between cuts", self.web_box)
+        form.addRow("Material left at the edges", self.edge_box)
+        form.addRow("Turning parts", self.angle_box)
+        column.addWidget(group)
+
+        group = QGroupBox("Holding it down")
+        form = QFormLayout(group)
+        self.hold_box = QComboBox()
+        self.hold_box.addItems(["Screws through the workpiece", "Clamps at the edges"])
+        self.count_box = whole(0, 36, 4)
+        self.head_box, self.reach_box = number(3, 40, 10, step=0.5), number(1, 40, 8)
+        self.reach_label = QLabel("Clamp reaches in")
+        form.addRow("With", self.hold_box)
+        form.addRow("How many", self.count_box)
+        form.addRow("Screw head or clamp width", self.head_box)
+        form.addRow(self.reach_label, self.reach_box)
+        note = QLabel("Click a hole in the picture: green = must use, red = don't use, again = automatic.")
+        note.setWordWrap(True)
+        form.addRow(note)
+        column.addWidget(group)
+
+        for box in (self.width_box, self.height_box, self.x_box, self.y_box, self.notch_box, self.tool_box, self.web_box,
+                    self.edge_box, self.count_box, self.head_box, self.reach_box):
+            box.valueChanged.connect(self.changed)
+        self.angle_box.currentIndexChanged.connect(self.changed)
+        self.hold_box.currentIndexChanged.connect(self.changed)
+        return page
+
+    def board_actions(self):
+        """What's under the picture: arranging, how it went, and saving."""
+        self.status = QLabel()
+        self.status.setWordWrap(True)
+        self.status.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        box = QWidget()
+        column = QVBoxLayout(box)
+        row = QHBoxLayout()
+        self.arrange_button = QPushButton("Arrange")
+        self.arrange_button.clicked.connect(self.arrange)
+        self.seconds_box = whole(2, 600, 15, " s")
+        self.seconds_box.setToolTip("Longer can find a tighter arrangement")
+        row.addWidget(self.arrange_button, 1)
+        row.addWidget(QLabel("search for"))
+        row.addWidget(self.seconds_box)
+        column.addLayout(row)
+        column.addWidget(self.status)
+
+        self.outline_check = QCheckBox("Workpiece outline")
+        self.holes_check = QCheckBox("Screw holes")
+        self.marks_check = QCheckBox("Tab marks")
+        row = QHBoxLayout()
+        row.addWidget(QLabel("SVG includes"))
+        for check in (self.outline_check, self.holes_check, self.marks_check):
+            check.setChecked(check is not self.marks_check)
+            row.addWidget(check)
+        column.addLayout(row)
+        row = QHBoxLayout()
+        self.svg_button, self.mks_button = QPushButton("Save SVG…"), QPushButton("Save Makera project (.mks)…")
+        self.svg_button.clicked.connect(self.save_svg)
+        self.mks_button.clicked.connect(self.save_mks)
+        row.addWidget(self.svg_button)
+        row.addWidget(self.mks_button)
+        column.addLayout(row)
+        return box
+
+    def trace_page(self):
+        page = QWidget()
+        column = QVBoxLayout(page)
+        note = QLabel("Makes a job that follows the cutter's path with the probe's laser, staying at the top of the "
+                      "Z travel, so you can see where it will cut.")
+        note.setWordWrap(True)
+        column.addWidget(note)
+        self.wait_check = QCheckBox("Wait for the main button before starting")
+        self.passes_check = QCheckBox("Trace every depth pass, not just once")
+        self.rapids_check = QCheckBox("Leave the laser on between cuts")
+        self.wait_check.setChecked(True)
+        for check in (self.wait_check, self.passes_check, self.rapids_check):
+            check.toggled.connect(self.show_trace)
+            column.addWidget(check)
+        group = QGroupBox("Paths to trace")
+        box = QVBoxLayout(group)
+        note = QLabel("Red paths are traced, grey dashed ones are left out. Click a path to switch it, or drag a "
+                      "rectangle over several:\n"
+                      "• Drag downwards: only paths fully inside it.\n"
+                      "• Drag upwards: also paths it touches.\n"
+                      "If all of them are red they're left out, otherwise they all turn red.")
+        note.setWordWrap(True)
+        box.addWidget(note)
+        row = QHBoxLayout()
+        self.all_button, self.none_button = QPushButton("Trace all"), QPushButton("Trace none")
+        self.all_button.clicked.connect(lambda: self.pick_all(True))
+        self.none_button.clicked.connect(lambda: self.pick_all(False))
+        row.addWidget(self.all_button)
+        row.addWidget(self.none_button)
+        box.addLayout(row)
+        column.addWidget(group)
+        self.trace_info = QLabel()
+        self.trace_info.setWordWrap(True)
+        column.addWidget(self.trace_info)
+        self.trace_button = QPushButton("Save laser trace (.nc)…")
+        self.trace_button.clicked.connect(self.save_trace)
+        column.addWidget(self.trace_button)
+        column.addStretch(1)
+        self.show_trace()
+        return page
+
+    # ------------------------------------------------------------ opening files
+
+    def dragEnterEvent(self, e):
+        if any(self.known(u.toLocalFile()) for u in e.mimeData().urls()):
+            e.acceptProposedAction()
+
+    def dropEvent(self, e):
+        self.open_files([u.toLocalFile() for u in e.mimeData().urls() if self.known(u.toLocalFile())])
+
+    def known(self, path):
+        return path.lower().endswith((".svg", ".mks", ".nc"))
+
+    def ask_open(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Open a project or job", self.folder, "Makera files (*.mks *.nc)")
+        if path:
+            self.open_files([path])
+
+    def ask_parts(self):
+        paths, _ = QFileDialog.getOpenFileNames(self, "Add parts", self.folder, "SVG drawings (*.svg)")
+        self.open_files(paths)
+
+    def open_files(self, paths):
+        problems = []
+        for path in paths:
+            self.folder = os.path.dirname(path)
+            name = os.path.basename(path)
+            try:
+                if path.lower().endswith(".svg"):
+                    problems += [f"{name}: {w}" for w in self.add_part(path)]
+                    self.pages.setCurrentIndex(0)
+                elif path.lower().endswith(".mks"):
+                    self.open_project(path)
+                elif path.lower().endswith(".nc"):
+                    self.open_job(path)
+            except ERRORS as e:
+                problems.append(f"{name}: {e}")
+            except Exception as e:             # a damaged file shouldn't take the window down
+                problems.append(f"{name}: can't be read ({type(e).__name__}: {e})")
+        self.changed()
+        if problems:
+            self.tell("\n\n".join(problems))
+
+    def open_project(self, path):
+        found = mks.summary(path)
+        self.use_template(path, found)
+        self.loading = True
+        for key, box in (("width", self.width_box), ("height", self.height_box), ("tool", self.tool_box)):
+            if key in found:
+                box.setValue(found[key])
+        self.loading = False
+        try:
+            header, items = mks.read_job(path)
+            self.job = (os.path.splitext(os.path.basename(path))[0], header, items)
+        except mks.MksError as e:
+            self.job = None
+            self.trace_info.setText(f"{os.path.basename(path)}: {e}")
+        self.show_trace()
+
+    def use_template(self, path, found):
+        self.template = path
+        self.tab_defaults = found.get("tabs", self.tab_defaults)
+        n, w, h = self.tab_defaults
+        tool = found.get("tool_name", "no 2D Contour toolpath, so it can't be used to save an .mks")
+        self.opened.setText(f"Settings from {os.path.basename(path)}: {found['thickness']:g} mm thick, {tool}. "
+                            f"New parts get {n} tabs, {w:g} mm wide and {h:g} mm high.")
+
+    def open_job(self, path):
+        header, items = makeprobe.read_job(path)
+        self.job = (os.path.splitext(os.path.basename(path))[0], header, items)
+        stock, tool = self.header_value("STOCK", "length", "width"), self.header_value("TOOL", "diameter")
+        self.loading = True
+        if stock:
+            self.width_box.setValue(stock[0])
+            self.height_box.setValue(stock[1])
+        if tool:
+            self.tool_box.setValue(tool[0])
+        self.loading = False
+        self.opened.setText(f"Workpiece size and cutter from {os.path.basename(path)}.")
+        self.pages.setCurrentIndex(1)
+        self.show_trace()
+
+    def header_value(self, kind, *names):
+        """Numbers from the opened job's header, such as its stock size."""
+        line = next((l for l in self.job[1] if l.startswith(f";@MKR|{kind}|")), "")
+        found = [re.search(rf"\|{n}=([\d.]+)", line) for n in names]
+        return [float(m[1]) for m in found] if all(found) else None
+
+    # ------------------------------------------------------------ the parts list
+
+    def add_part(self, path, quantity=1, tabs=None):
+        parts, warnings = shapes.read_parts(path)
+        count, width, height = tabs or self.tab_defaults
+        row = self.table.rowCount()
+        self.table.insertRow(row)
+        self.parts.append({"path": path, "parts": parts})
+        size = parts[0].size
+        item = QTableWidgetItem(os.path.basename(path))
+        item.setToolTip(f"{path}\n{size[0]:.1f} x {size[1]:.1f} mm"
+                        + (f", and {len(parts) - 1} more separate pieces" if len(parts) > 1 else ""))
+        self.table.setItem(row, 0, item)
+        boxes = [whole(0, 500, quantity), whole(0, 50, count), number(0.5, 50, width, "", places=1),
+                 number(0.1, 50, height, "", 0.1, 1)]
+        for column, box in enumerate(boxes, 1):
+            box.valueChanged.connect(self.changed)
+            self.table.setCellWidget(row, column, box)
+        if len(parts) > 1:
+            warnings = warnings + [f"has {len(parts)} separate outlines, so each copy is {len(parts)} pieces that "
+                                   "can go in different places"]
+        return warnings
+
+    def remove_parts(self):
+        for row in sorted({i.row() for i in self.table.selectedIndexes()}, reverse=True):
+            self.table.removeRow(row)
+            del self.parts[row]
+        self.changed()
+
+    def row_values(self, row):
+        return [self.table.cellWidget(row, c).value() for c in range(1, len(COLUMNS))]
+
+    def jobs(self):
+        out = []
+        for row, entry in enumerate(self.parts):
+            quantity, *tabs = self.row_values(row)
+            name = os.path.splitext(os.path.basename(entry["path"]))[0]
+            out += [layout.Job(row, part, name, tuple(tabs)) for _ in range(quantity) for part in entry["parts"]]
+        return out
+
+    # ------------------------------------------------------------ arranging
+
+    def settings(self):
+        return layout.Settings(
+            self.width_box.value(), self.height_box.value(), (self.x_box.value(), self.y_box.value()),
+            self.tool_box.value(), self.web_box.value(), self.edge_box.value(), self.count_box.value(),
+            self.head_box.value(), self.hold_box.currentIndex() == 1, self.reach_box.value(),
+            tuple(ANGLES[self.angle_box.currentText()]), frozenset(self.must), frozenset(self.never),
+            self.seconds_box.value(), self.notch_box.value())
+
+    def ask_machine(self):
+        dialog = MachineDialog(self, *self.machine)
+        if dialog.exec() == QDialog.Accepted:
+            self.set_machine(*dialog.values())
+
+    def set_machine(self, offset, travel):
+        if self.attempt(lambda: shapes.write_machine(MACHINE_FILE, offset, travel)):
+            self.machine = offset, travel
+            self.bed = self.view.bed = shapes.Z1_BED.adjusted(offset, travel)
+            self.changed()
+
+    def cycle_hole(self, i):
+        if i in self.must:
+            self.must.remove(i)
+            self.never.add(i)
+        elif i in self.never:
+            self.never.remove(i)
+        else:
+            self.must.add(i)
+        self.changed()
+
+    def changed(self):
+        """A setting that affects the arrangement was changed."""
+        if self.loading:
+            return
+        if self.search:
+            self.search.stopping = True
+        self.stale = True
+        self.view.settings, self.view.layout = self.settings(), None
+        self.view.update()
+        for w in (self.reach_box, self.reach_label):
+            w.setEnabled(self.hold_box.currentIndex() == 1)
+        self.holes_check.setEnabled(self.hold_box.currentIndex() == 0)
+        self.report()
+
+    def report(self, extra=""):
+        s, result = self.view.settings, self.view.layout
+        lines = [extra] if extra else []
+        if result:
+            total = len(result.placed) + len(result.missing)
+            lines.append(f"{len(result.placed)} of {total} pieces placed, {len(result.holds)} "
+                         f"{'clamps' if s.clamps else 'screws'}, no cut further than {result.reach:.0f} mm from one."
+                         if result.holds else f"{len(result.placed)} of {total} pieces placed.")
+            if min(result.offcut) >= 5:
+                lines.append(f"Biggest strip left whole: {result.offcut[0]:.0f} x {result.offcut[1]:.0f} mm"
+                             + ("." if layout.notch_corner(self.bed, s) is None else ", less the cut-out corner."))
+            warnings = result.warnings
+        else:
+            lines.append("Add SVG files to begin." if not self.parts else "Press Arrange.")
+            warnings = layout.sheet_warnings(self.bed, s)
+        lines += [f"⚠ {w[0].upper() + w[1:]}." for w in warnings]
+        self.status.setText("\n".join(lines))
+        ready = bool(result and result.placed and not self.search and not self.stale)
+        self.svg_button.setEnabled(ready)
+        self.mks_button.setEnabled(ready)
+        self.arrange_button.setEnabled(bool(self.parts))
+        self.arrange_button.setText("Stop" if self.search and not self.search.stopping else "Arrange")
+
+    def arrange(self):
+        if self.search:
+            self.search.stopping = True
+            self.report("Stopping…")
+            return
+        jobs = self.jobs()
+        if not jobs:
+            self.tell("Every part's quantity is 0.")
+            return
+        self.stale = False
+        self.view.settings, self.view.layout = self.settings(), None
+        self.search = Search(self.bed, jobs, self.view.settings, self)
+        self.search.better.connect(self.search_better)
+        self.search.finished_with.connect(self.search_done)
+        self.search.failed.connect(self.search_failed)
+        self.search.start()
+        self.report("Searching…")
+
+    def search_better(self, best, tries, done):
+        if self.stale or not self.search:
+            return
+        if best:
+            self.view.layout = best
+            self.view.update()
+        self.report(f"Searching… {done:.0%}, {tries} arrangements tried.")
+
+    def end_search(self):
+        self.search.wait()
+        self.search = None
+
+    def search_done(self, result, tries):
+        self.end_search()
+        if not self.stale:
+            self.view.layout = result
+            self.view.update()
+        self.report("" if self.stale else f"{tries} arrangements tried.")
+
+    def search_failed(self, message):
+        self.end_search()
+        self.view.layout = None
+        self.report()
+        self.tell("The search failed.\n\n" + message)
+
+    # ------------------------------------------------------------ saving
+
+    def ask_save(self, title, name, kind):
+        path, _ = QFileDialog.getSaveFileName(self, title, os.path.join(self.folder, name), kind)
+        if path:
+            self.folder = os.path.dirname(path)
+        return path
+
+    def attempt(self, action):
+        try:
+            action()
+            return True
+        except ERRORS as e:
+            self.tell(f"Not saved: {e}")
+            return False
+
+    def save_svg(self):
+        path = self.ask_save("Save the board", "board.svg", "SVG drawing (*.svg)")
+        if path and self.attempt(lambda: self.write_svg(path)):
+            self.report(f"Saved {os.path.basename(path)}. Its bottom-left corner is the anchor.")
+
+    def write_svg(self, path):
+        s = self.view.settings
+        layout.write_svg(path, self.view.layout, s, np.negative(s.offset),
+                         layout.board_outline(self.bed, s) if self.outline_check.isChecked() else None,
+                         5.5 if self.holes_check.isChecked() else 0, self.marks_check.isChecked())
+
+    def save_mks(self):
+        if not self.template or not os.path.exists(self.template):
+            self.tell("First open one of your .mks projects that has a 2D Contour toolpath.\n\nThe new project copies "
+                      "its material, tools, depths and speeds. That project itself isn't changed.")
+            return
+        path = self.ask_save("Save a Makera Studio project", "board.mks", "Makera Studio project (*.mks)")
+        if path and self.attempt(lambda: self.write_mks(path)):
+            x, y = self.view.settings.offset
+            where = "the anchor" if not x and not y else f"{x:g}, {y:g} from the anchor"
+            text = (f"Saved {os.path.basename(path)}. Its zero is the workpiece's front-left corner, at {where}. "
+                    "Open it in Makera Studio and calculate the toolpaths.")
+            parts = [p.job.part for p in self.view.layout.placed]
+            if any(p.lines for p in parts):
+                text += "\n⚠ Open lines inside the parts were left out; only the SVG has them."
+            if any(p.inner for p in parts) and not mks.summary(self.template)["pocket"]:
+                text += (f"\n⚠ {os.path.basename(self.template)} has no 2D Pocket toolpath to copy, so the shapes "
+                         "inside the parts are in the project but nothing cuts them yet.")
+            self.report(text)
+
+    def write_mks(self, path):
+        s, result, layers = self.view.settings, self.view.layout, []
+        for row, entry in enumerate(self.parts):
+            placed = [p for p in result.placed if p.job.source == row]
+            if not placed:
+                continue
+            _, _, width, height = self.row_values(row)
+            layers.append({"name": os.path.basename(entry["path"]), "outer": [(p.outline, p.tabs) for p in placed],
+                           "inner": [shapes.apply(p.matrix, c.points) for p in placed for c in p.job.part.inner],
+                           "tab_width": width, "tab_height": height})
+        if not s.clamps and result.holds and self.holes_check.isChecked():
+            a = np.arange(72) * math.pi / 36
+            ring = np.column_stack([np.cos(a), np.sin(a)]) * 2.75
+            layers.append({"name": "Screw holes (no toolpath)", "outer": [], "cut": False,
+                           "inner": [ring + bolt for bolt, _ in result.hold_spots.values()]})
+        mks.write_project(path, self.template, layers, (s.width, s.height), self.picture())
+
+    def picture(self):
+        """The project's 800 x 600 thumbnail."""
+        view = View(self.bed)
+        view.settings, view.layout = self.view.settings, self.view.layout
+        view.resize(800, 600)
+        image = QImage(800, 600, QImage.Format_RGB32)
+        view.render(image)
+        buffer = QBuffer()
+        buffer.open(QBuffer.WriteOnly)
+        image.save(buffer, "PNG")
+        return bytes(buffer.data())
+
+    # ------------------------------------------------------------ laser trace
+
+    def trace_options(self):
+        # The paths were planned when they were shown, so every one that's left has to be traced as it is.
+        return {"every_pass": True, "rapids": self.rapids_check.isChecked(), "wait": self.wait_check.isChecked()}
+
+    def show_trace(self):
+        trace, stock = None, None
+        if self.job:
+            trace = makeprobe.plan_trace(self.job[2], self.passes_check.isChecked())
+            stock = self.header_value("STOCK", "length", "width")
+        self.view.show_paths(trace, stock, self.job is self.traced_job)
+        self.traced_job = self.job
+        self.report_trace()
+
+    def chosen(self):
+        """The paths left in, with the name of each toolpath that still has any."""
+        out, name = [], None
+        for i, item in enumerate(self.view.trace):
+            if item[0] == "name":
+                name = item
+            elif i not in self.view.off:
+                out += [name, item] if name else [item]
+                name = None
+        return out
+
+    def pick_all(self, on):
+        self.view.off = set() if on else set(self.view.shapes)
+        self.view.update()
+        self.report_trace()
+
+    def report_trace(self):
+        total = len(self.view.shapes)
+        count = total - len(self.view.off)
+        self.trace_button.setEnabled(count > 0)
+        self.all_button.setEnabled(count < total)
+        self.none_button.setEnabled(count > 0)
+        if not self.job:
+            return
+        text = f"{self.job[0]}: {count} of {total} paths."
+        if count:
+            _, length, seconds, b = makeprobe.build_trace(self.chosen(), **self.trace_options())
+            text += (f" X {b[0]:.1f} to {b[2]:.1f}, Y {b[1]:.1f} to {b[3]:.1f} mm. {length / 1000:.1f} m, "
+                     f"about {max(1, round(seconds / 60))} min.")
+        self.trace_info.setText(text)
+
+    def save_trace(self):
+        name, header, _ = self.job
+        path = self.ask_save("Save the laser trace", name + "_LASER.nc", "Z1 job (*.nc)")
+        if path and self.attempt(lambda: makeprobe.write_trace(path, header, self.chosen(), **self.trace_options())):
+            self.trace_info.setText(f"Saved {os.path.basename(path)}.")
+
+    def page_changed(self, i):
+        self.view.tracing = i == 1
+        self.actions.setVisible(i == 0)
+        self.view.reset()
+
+    # ------------------------------------------------------------ remembering things
+
+    def tell(self, text):
+        QMessageBox.information(self, self.windowTitle(), text)
+
+    def saved_boxes(self):
+        return {"width": self.width_box, "height": self.height_box, "x": self.x_box, "y": self.y_box,
+                "notch": self.notch_box,
+                "tool": self.tool_box, "web": self.web_box, "edge": self.edge_box, "holds": self.count_box,
+                "head": self.head_box, "reach": self.reach_box, "seconds": self.seconds_box}
+
+    def saved_lists(self):
+        return {"angles": self.angle_box, "hold with": self.hold_box}
+
+    def saved_checks(self):
+        return {"svg outline": self.outline_check, "svg holes": self.holes_check, "svg tabs": self.marks_check,
+                "trace wait": self.wait_check, "trace passes": self.passes_check, "trace rapids": self.rapids_check}
+
+    def load_settings(self):
+        try:
+            with open(SETTINGS_FILE, encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            return
+        for key, box in self.saved_boxes().items():
+            if key in data:
+                box.setValue(data[key])
+        for key, box in self.saved_lists().items():
+            box.setCurrentText(data.get(key, box.currentText()))
+        for key, box in self.saved_checks().items():
+            box.setChecked(data.get(key, box.isChecked()))
+        self.folder = data.get("folder", self.folder)
+        self.must, self.never = set(data.get("must", [])), set(data.get("never", []))
+        try:
+            if data.get("template"):
+                self.use_template(data["template"], mks.summary(data["template"]))
+        except ERRORS:
+            pass                              # moved or deleted since; saving an .mks asks for one again
+        for part in data.get("parts", []):
+            try:
+                self.add_part(part["path"], part["quantity"], part["tabs"])
+            except ERRORS:
+                pass
+
+    def save_settings(self):
+        data = {k: b.value() for k, b in self.saved_boxes().items()}
+        data |= {k: b.currentText() for k, b in self.saved_lists().items()}
+        data |= {k: b.isChecked() for k, b in self.saved_checks().items()}
+        rows = [(entry["path"], *self.row_values(row)) for row, entry in enumerate(self.parts)]
+        data |= {"folder": self.folder, "must": sorted(self.must), "never": sorted(self.never),
+                 "template": self.template, "parts": [{"path": p, "quantity": q, "tabs": t} for p, q, *t in rows]}
+        with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=1)
+
+    def closeEvent(self, e):
+        if self.search:
+            self.search.stopping = True
+            self.search.wait()
+        try:
+            self.save_settings()
+        except OSError:
+            pass
+        e.accept()
+
+
+def main():
+    app = QApplication(sys.argv)
+    window = Window()
+    window.show()
+    files = [os.path.abspath(a) for a in sys.argv[1:] if window.known(a)]
+    if window.machine_problem:
+        window.tell(window.machine_problem)
+    if files:
+        window.open_files(files)
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()
