@@ -1,4 +1,5 @@
-"""Board maker: arranges parts on a workpiece for the Makera Z1, and makes laser traces of its jobs."""
+"""Board maker: arranges parts on a workpiece for the Makera Z1, makes laser traces of its jobs, cuts single lines,
+and makes jobs follow a surface that isn't flat."""
 import json
 import math
 import os
@@ -14,9 +15,11 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComb
                                QVBoxLayout, QWidget)
 
 import layout
+import linecut
 import makeprobe
 import mks
 import shapes
+import surface
 
 FROZEN = getattr(sys, "frozen", False)
 PROGRAM = sys.executable if FROZEN else os.path.abspath(__file__)
@@ -28,6 +31,7 @@ ANGLES = {"Quarter turns": range(0, 360, 90), "Half turns only (keeps grain)": (
 ERRORS = (shapes.ShapeError, mks.MksError, makeprobe.JobError, OSError)
 CLICK_REACH = 9        # pixels from a laser path that still count as on it
 SAME_PATH = 0.2        # mm; depth passes this close together are picked as one
+BOARD, TRACE, LINES, PROBE = range(4)       # the tabs
 COLUMNS = ["Part", "Quantity", "Tabs", "Tab width", "Tab height"]
 
 
@@ -58,12 +62,16 @@ class View(QWidget):
     """The picture of the board. Everything is drawn in mm from the workpiece's front-left corner."""
     hole_clicked = Signal(int)
     picked = Signal()                    # the choice of laser paths changed
+    spots_changed = Signal()             # a point to probe was added or removed
 
     def __init__(self, bed):
         super().__init__()
         self.bed = bed
         self.settings, self.layout, self.trace, self.stock = None, None, None, None
-        self.tracing = False
+        self.tracing = False                 # showing a job's paths instead of the board
+        self.empty = ""                      # what to say when there are none
+        self.probing = False                 # clicks add and remove points to probe, not paths
+        self.spots, self.heights = [], None  # those points, and what was measured there
         self.low, self.high = np.zeros(2), np.ones(2) * 200          # what's in view; set when drawing
         self.zoom, self.pan, self.drag = 1.0, QPointF(0, 0), None
         self.box_from = self.box_to = None        # the selection rectangle's corners, while the button is down
@@ -119,6 +127,9 @@ class View(QWidget):
     def mousePressEvent(self, e):
         if e.button() == Qt.MiddleButton:
             self.drag = e.position()
+        elif e.button() == Qt.LeftButton and self.probing:
+            if self.trace:
+                self.click_spot(e.position())
         elif e.button() == Qt.LeftButton and self.tracing:
             self.box_from = self.box_to = e.position()
             self.point_at(e.position())
@@ -132,6 +143,8 @@ class View(QWidget):
             self.pan += e.position() - self.drag
             self.drag = e.position()
             self.update()
+        elif self.probing:
+            self.setCursor(Qt.CrossCursor if self.spot_at(e.position()) is None else Qt.PointingHandCursor)
         elif self.tracing:
             self.point_at(e.position())
         else:
@@ -159,6 +172,37 @@ class View(QWidget):
         if self.box_from is None and self.hot:
             self.hot = set()
             self.update()
+
+    # ------------------------------------------------------------ picking points to probe
+
+    def spot_at(self, q):
+        far = [(self.to_screen(p) - q).manhattanLength() for p in self.spots]
+        return far.index(min(far)) if far and min(far) < 14 else None
+
+    def click_spot(self, q):
+        i = self.spot_at(q)
+        if i is None:
+            self.spots.append(tuple(round(v, 1) + 0.0 for v in self.to_mm(q)))
+        else:
+            del self.spots[i]
+        self.heights = None
+        self.spots_changed.emit()
+        self.update()
+
+    def draw_spots(self, g):
+        for i, p in enumerate(self.spots):
+            at = self.to_screen(p)
+            g.setPen(QPen(QColor("#fff"), 1.5))
+            g.setBrush(QColor("#1070ff"))
+            g.drawEllipse(at, 9, 9)
+            g.drawText(QRectF(at.x() - 12, at.y() - 9, 24, 18), Qt.AlignCenter, str(i + 1))
+            if self.heights is not None:
+                label = QRectF(at.x() - 27, at.y() + 11, 54, 17)
+                g.setPen(Qt.NoPen)
+                g.setBrush(QColor(20, 30, 45, 210))
+                g.drawRoundedRect(label, 3, 3)
+                g.setPen(QColor("#fff"))
+                g.drawText(label, Qt.AlignCenter, f"{self.heights[i]:+.2f}")
 
     # ------------------------------------------------------------ picking laser paths
 
@@ -252,7 +296,7 @@ class View(QWidget):
     def draw_trace(self, g):
         if self.trace is None:
             g.setPen(QColor("#c0c4c8"))
-            g.drawText(self.rect(), Qt.AlignCenter, "Open a job (.nc), or a project (.mks) with calculated toolpaths")
+            g.drawText(self.rect(), Qt.AlignCenter, self.empty)
             return
         if self.stock:
             g.setPen(QPen(QColor("#777"), 1))
@@ -282,6 +326,8 @@ class View(QWidget):
         o = self.to_screen((0, 0))
         g.drawLine(o + QPointF(-8, 0), o + QPointF(8, 0))
         g.drawLine(o + QPointF(0, -8), o + QPointF(0, 8))
+        if self.probing:
+            self.draw_spots(g)
 
     def draw_paths(self, g, which, pen):
         k, o = self.scale(), self.to_screen((0, 0))
@@ -454,12 +500,19 @@ class Window(QMainWindow):
 
         self.view = View(self.bed)
         self.view.hole_clicked.connect(self.cycle_hole)
-        self.view.picked.connect(self.report_trace)
-        self.traced_job = None           # the job the view's paths came from
+        self.view.picked.connect(self.report_job)
+        self.view.spots_changed.connect(self.report_probe)
+        self.traced_job = None           # the job the view's laser paths came from
+        self.job_file = None             # where the opened job is, if it's an .nc
+        self.probed = None               # when the heights were measured, how much point 1 moved, and if zero's still there
+        self.lines = None                # the opened job cut up into lines, if it's an .nc
+        self.page, self.kept = BOARD, {}      # the tab being shown, and what was left out on the others: {tab: (job, off)}
         self.actions = self.board_actions()
         self.pages = QTabWidget()
         self.pages.addTab(self.board_page(), "Board layout")
         self.pages.addTab(self.trace_page(), "Laser trace")
+        self.pages.addTab(self.lines_page(), "Cut lines")
+        self.pages.addTab(self.probe_page(), "Probe")
         self.pages.currentChanged.connect(self.page_changed)
         open_button = QPushButton("Open project or job (.mks, .nc)…")
         open_button.clicked.connect(self.ask_open)
@@ -648,6 +701,72 @@ class Window(QMainWindow):
         self.show_trace()
         return page
 
+    def lines_page(self):
+        page = QWidget()
+        column = QVBoxLayout(page)
+        note = QLabel("Makes a job that cuts single lines out of another one, going back and forth along each until it's "
+                      "at full depth. It keeps the job's zero, depths, tabs, feeds, cutter and spindle speed.\n\n"
+                      "Click the lines to cut, or drag a rectangle over several: downwards for lines fully inside it, "
+                      "upwards for ones it touches too. Red lines get cut, grey dashed ones don't.\n\n"
+                      "The line is where the centre of the cutter goes, just as in the job.")
+        note.setWordWrap(True)
+        column.addWidget(note)
+        self.no_lines_button = QPushButton("Cut none")
+        self.no_lines_button.clicked.connect(lambda: self.pick_all(False))
+        column.addWidget(self.no_lines_button)
+        self.lines_info = QLabel()
+        self.lines_info.setWordWrap(True)
+        column.addWidget(self.lines_info)
+        self.lines_button = QPushButton("Save line cuts (.nc)…")
+        self.lines_button.clicked.connect(self.save_lines)
+        column.addWidget(self.lines_button)
+        column.addStretch(1)
+        return page
+
+    def probe_page(self):
+        page = QWidget()
+        column = QVBoxLayout(page)
+        note = QLabel("For a workpiece that isn't quite flat: measures its height at points you choose, then makes a copy of "
+                      "a job that goes up and down with it.\n\n"
+                      "1. Open the job (.nc) and click where to probe, away from holes and edges. Click a point again to "
+                      "remove it. Spread them round the cuts; the height in between is worked out from them.")
+        note.setWordWrap(True)
+        column.addWidget(note)
+        self.no_spots_button = QPushButton("Remove all points")
+        self.no_spots_button.clicked.connect(self.clear_spots)
+        column.addWidget(self.no_spots_button)
+        self.spots_info = QLabel()
+        self.spots_info.setWordWrap(True)
+        self.spots_info.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        column.addWidget(self.spots_info)
+        note = QLabel("2. Set the job's X and Y zero as usual, then run this from Makera Studio. The laser shows each point "
+                      "before the probe goes down.")
+        note.setWordWrap(True)
+        column.addWidget(note)
+        self.each_check = QCheckBox("Wait for the main button at every point, not just the first")
+        self.each_check.setChecked(True)
+        column.addWidget(self.each_check)
+        self.probe_button = QPushButton("Save probe job (.nc)…")
+        self.probe_button.clicked.connect(self.save_probe)
+        column.addWidget(self.probe_button)
+        note = QLabel("3. When it has finished:")
+        column.addWidget(note)
+        self.heights_button = QPushButton("Read the heights from Studio's log")
+        self.heights_button.clicked.connect(self.read_heights)
+        column.addWidget(self.heights_button)
+        self.heights_info = QLabel()
+        self.heights_info.setWordWrap(True)
+        column.addWidget(self.heights_info)
+        note = QLabel("4. Save the new job and run it with Z probe and auto-levelling turned off in Studio. Don't set Z zero "
+                      "again: the probe job has set it at point 1.")
+        note.setWordWrap(True)
+        column.addWidget(note)
+        self.follow_button = QPushButton("Save job that follows the surface (.nc)…")
+        self.follow_button.clicked.connect(self.save_follow)
+        column.addWidget(self.follow_button)
+        column.addStretch(1)
+        return page
+
     # ------------------------------------------------------------ opening files
 
     def dragEnterEvent(self, e):
@@ -698,13 +817,14 @@ class Window(QMainWindow):
             if key in found:
                 box.setValue(found[key])
         self.loading = False
+        self.lines = self.job_file = None
         try:
             header, items = mks.read_job(path)
             self.job = (os.path.splitext(os.path.basename(path))[0], header, items)
         except mks.MksError as e:
             self.job = None
             self.trace_info.setText(f"{os.path.basename(path)}: {e}")
-        self.show_trace()
+        self.show_job()
 
     def use_template(self, path, found):
         self.template = path
@@ -716,6 +836,8 @@ class Window(QMainWindow):
 
     def open_job(self, path):
         header, items = makeprobe.read_job(path)
+        self.lines = linecut.read_lines(path)[1]
+        self.job_file = path
         self.job = (os.path.splitext(os.path.basename(path))[0], header, items)
         stock, tool = self.header_value("STOCK", "length", "width"), self.header_value("TOOL", "diameter")
         self.loading = True
@@ -726,8 +848,9 @@ class Window(QMainWindow):
             self.tool_box.setValue(tool[0])
         self.loading = False
         self.opened.setText(f"Workpiece size and cutter from {os.path.basename(path)}.")
-        self.pages.setCurrentIndex(1)
-        self.show_trace()
+        if self.page == BOARD:
+            self.pages.setCurrentIndex(TRACE)
+        self.show_job()
 
     def header_value(self, kind, *names):
         """Numbers from the opened job's header, such as its stock size."""
@@ -967,8 +1090,16 @@ class Window(QMainWindow):
         # The paths were planned when they were shown, so every one that's left has to be traced as it is.
         return {"every_pass": True, "rapids": self.rapids_check.isChecked(), "wait": self.wait_check.isChecked()}
 
+    def show_job(self):
+        {LINES: self.show_lines, PROBE: self.show_probe}.get(self.page, self.show_trace)()
+
+    def report_job(self):
+        if self.page != PROBE:
+            self.report_lines() if self.page == LINES else self.report_trace()
+
     def show_trace(self):
         trace, stock = None, None
+        self.view.empty = "Open a job (.nc), or a project (.mks) with calculated toolpaths"
         if self.job:
             trace = makeprobe.plan_trace(self.job[2], self.passes_check.isChecked())
             stock = self.header_value("STOCK", "length", "width")
@@ -990,7 +1121,7 @@ class Window(QMainWindow):
     def pick_all(self, on):
         self.view.off = set() if on else set(self.view.shapes)
         self.view.update()
-        self.report_trace()
+        self.report_job()
 
     def report_trace(self):
         total = len(self.view.shapes)
@@ -1013,9 +1144,149 @@ class Window(QMainWindow):
         if path and self.attempt(lambda: makeprobe.write_trace(path, header, self.chosen(), **self.trace_options())):
             self.trace_info.setText(f"Saved {os.path.basename(path)}.")
 
+    # ------------------------------------------------------------ cutting single lines
+
+    def show_lines(self):
+        self.traced_job = None
+        paths = [("path", [p[:2] for p in line.passes[0]]) for line in self.lines] if self.lines else None
+        self.view.empty = "Open a job (.nc)"
+        self.view.show_paths(paths, self.header_value("STOCK", "length", "width") if paths else None, False)
+        self.view.off = set(self.view.shapes)
+        self.report_lines()
+
+    def chosen_lines(self):
+        return [line for i, line in enumerate(self.lines or []) if i not in self.view.off]
+
+    def report_lines(self):
+        lines = self.chosen_lines()
+        self.lines_button.setEnabled(bool(lines))
+        self.no_lines_button.setEnabled(bool(lines))
+        if not self.lines:
+            self.lines_info.setText("This needs the .nc; an .mks doesn't say how fast to cut." if self.job else "")
+            return
+        text = f"{self.job[0]}: {len(lines)} of {len(self.lines)} lines."
+        if lines:
+            try:
+                _, length, seconds = linecut.build(lines)
+            except makeprobe.JobError as e:
+                self.lines_button.setEnabled(False)
+                self.lines_info.setText(f"{text} ⚠ {str(e)[0].upper() + str(e)[1:]}.")
+                return
+            one = lines[0].passes
+            deep = -min(p[2] for line in lines for points in line.passes for p in points)
+            size = sum(math.dist(a[:2], b[:2]) for a, b in zip(one[0], one[0][1:]))
+            text += f" {size:.1f} mm long, {len(one)} passes." if len(lines) == 1 else ""
+            text += (f" Down to {deep:.2f} mm, at most {max(line.step for line in lines):.2f} mm at a time. "
+                     f"{length / 1000:.1f} m of cutting, about {max(1, round(seconds / 60))} min.")
+            tools = {line.toolpath.name for line in lines}
+            text += f"\nFrom {', '.join(sorted(tools))}."
+        self.lines_info.setText(text)
+
+    def save_lines(self):
+        name, header, _ = self.job
+        path = self.ask_save("Save the line cuts", name + "_LINES.nc", "Z1 job (*.nc)")
+        if path and self.attempt(lambda: linecut.write(path, header, self.chosen_lines())):
+            self.lines_info.setText(f"Saved {os.path.basename(path)}. Open it here to check it or make a laser trace of it.")
+
+    # ------------------------------------------------------------ probing the surface
+
+    def show_probe(self):
+        self.traced_job = None
+        self.view.empty = "Open a job (.nc)"
+        paths = makeprobe.plan_trace(self.job[2]) if self.job else None
+        self.view.show_paths(paths, self.header_value("STOCK", "length", "width") if paths else None, False)
+        self.view.lines = None               # clicks pick points here, not paths
+        self.report_probe()
+
+    def clear_spots(self):
+        self.view.spots, self.view.heights = [], None
+        self.view.update()
+        self.report_probe()
+
+    def report_probe(self):
+        spots, stock = self.view.spots, self.view.stock
+        self.no_spots_button.setEnabled(bool(spots))
+        for button in (self.probe_button, self.heights_button):
+            button.setEnabled(len(spots) > 2)
+        text = "   ".join(f"{i}: {x:g}, {y:g}" for i, (x, y) in enumerate(spots, 1))
+        text = f"X, Y from the job's zero: {text}" if spots else "No points yet."
+        if 0 < len(spots) < 3:
+            text += "\nPick at least 3."
+        outside = [str(i) for i, p in enumerate(spots, 1) if stock and not all(0 <= a <= b for a, b in zip(p, stock))]
+        if outside:
+            text += f"\n⚠ Outside the workpiece: {', '.join(outside)}."
+        self.spots_info.setText(text)
+        self.follow_button.setEnabled(False)
+        if self.view.heights is None:
+            self.heights_info.setText("")
+            return
+        self.follow_button.setEnabled(bool(self.job_file))
+        when, drift, last = self.probed
+        heights, warnings = self.view.heights, []
+        text = f"Measured {when}. The points are {heights.max() - heights.min():.2f} mm from lowest to highest; "
+        text += "the picture shows how far each is above or below point 1."
+        if abs(drift) > 0.05:
+            warnings.append(f"Point 1 was {drift:+.2f} mm different when it was probed again at the end, so something moved. "
+                            "Check that the workpiece is held down firmly and run it again")
+        if not last:
+            warnings.append("Something else has been probed since then, so Z zero has probably moved. Run the probe job again")
+        if not self.job_file:
+            warnings.append("This needs the .nc, not an .mks")
+        self.heights_info.setText("\n".join([text] + [f"⚠ {w}." for w in warnings]))
+
+    def save_probe(self):
+        path = self.ask_save("Save the probe job", "probe points.nc", "Z1 job (*.nc)")
+        if path and self.attempt(lambda: surface.write_probe(path, self.view.spots, self.each_check.isChecked(),
+                                                                         self.job[1] if self.job else ())):
+            self.view.heights = None         # they'd be from before
+            self.view.update()
+            self.report_probe()
+            self.heights_info.setText(f"Saved {os.path.basename(path)}.")
+
+    def read_heights(self):
+        self.view.heights = None
+        try:
+            when, self.view.heights, drift, last = surface.read_heights(self.view.spots)
+            self.probed = when, drift, last
+        except ERRORS as e:
+            self.tell(f"{e}.")
+        self.view.update()
+        self.report_probe()
+
+    def save_follow(self):
+        shape = surface.Surface(self.view.spots, self.view.heights)
+        try:
+            lines, cuts = surface.follow(self.job_file, shape)
+        except ERRORS as e:
+            self.tell(f"Not saved: {e}.")
+            return
+        path = self.ask_save("Save the job that follows the surface", self.job[0] + "_SURFACE.nc", "Z1 job (*.nc)")
+        if not path or not self.attempt(lambda: surface.write(path, lines)):
+            return
+        up = shape(cuts)
+        text = (f"Saved {os.path.basename(path)}. Along the cuts the surface goes from {up.min():+.2f} to {up.max():+.2f} mm. "
+                "Cuts right through the workpiece go up and down with it too, so check they still go deep enough, and not "
+                "too deep into the bed.")
+        spots, cuts = np.array(self.view.spots), np.array(cuts)
+        beyond = max((spots.min(0) - cuts.min(0)).max(), (cuts.max(0) - spots.max(0)).max())
+        if beyond > 20:
+            text += (f"\n⚠ Some cuts are up to {beyond:.0f} mm outside the points you probed, where the height is only a guess. "
+                     "Probing nearer to them would be better.")
+        self.heights_info.setText(text)
+
     def page_changed(self, i):
-        self.view.tracing = i == 1
-        self.actions.setVisible(i == 0)
+        if self.page != BOARD:
+            self.kept[self.page] = self.job, self.view.off
+        self.page = i
+        self.view.tracing = i != BOARD
+        self.view.probing = i == PROBE
+        self.actions.setVisible(i == BOARD)
+        if i != BOARD:
+            self.show_job()
+            job, off = self.kept.get(i, (None, None))
+            if job and job is self.job:
+                self.view.off = off
+                self.report_job()
         self.view.reset()
 
     # ------------------------------------------------------------ remembering things
@@ -1034,7 +1305,8 @@ class Window(QMainWindow):
 
     def saved_checks(self):
         return {"svg outline": self.outline_check, "svg holes": self.holes_check, "svg tabs": self.marks_check,
-                "trace wait": self.wait_check, "trace passes": self.passes_check, "trace rapids": self.rapids_check}
+                "trace wait": self.wait_check, "trace passes": self.passes_check, "trace rapids": self.rapids_check,
+                "probe wait": self.each_check}
 
     def load_settings(self):
         try:
@@ -1050,6 +1322,7 @@ class Window(QMainWindow):
         for key, box in self.saved_checks().items():
             box.setChecked(data.get(key, box.isChecked()))
         self.folder = data.get("folder", self.folder)
+        self.view.spots = [tuple(p) for p in data.get("probe points", [])]
         self.must, self.never = set(data.get("must", [])), set(data.get("never", []))
         try:
             if data.get("template"):
@@ -1067,6 +1340,7 @@ class Window(QMainWindow):
         data |= {k: b.currentText() for k, b in self.saved_lists().items()}
         data |= {k: b.isChecked() for k, b in self.saved_checks().items()}
         rows = [(entry["path"], *self.row_values(row)) for row, entry in enumerate(self.parts)]
+        data |= {"probe points": self.view.spots}
         data |= {"folder": self.folder, "must": sorted(self.must), "never": sorted(self.never),
                  "template": self.template, "parts": [{"path": p, "quantity": q, "tabs": t} for p, q, *t in rows]}
         with open(SETTINGS_FILE, "w", encoding="utf-8") as f:

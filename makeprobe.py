@@ -70,24 +70,20 @@ def arc_points(x0, y0, x1, y1, words, clockwise):
     return pts + [(x1, y1)]
 
 
-def read_job(path):
-    """Return (header lines, items). Items are ('path', [points]), ('hole', point), ('name', text)."""
-    header, names, items = [], {}, []
+def moves(path):
+    """Read a job, yielding (kind, value, state):
+
+    'header' text; 'name' (toolpath number, name); 'break' where a cut has to end;
+    'move' (motion, from, to, points on the way), with from and to as (x, y, z), None where not known yet.
+    The state is what's switched on: tool, speed, spindle, coolant and feed; and the line number in the file.
+    """
+    names = {}
     x = y = z = None
     motion, scale = None, 1.0
-    line = []          # the cut being followed
-    plunged = False    # went down into the stock and hasn't moved sideways since
-
-    def end_cut():
-        nonlocal line, plunged
-        if len(line) > 1:
-            items.append(("path", line))
-        if plunged and x is not None and y is not None:
-            items.append(("hole", (x, y)))
-        line, plunged = [], False
-
+    state = {"tool": None, "speed": None, "spindle": None, "coolant": set(), "feed": None}
     with open(path, encoding="utf-8", errors="replace") as f:
         for number, raw in enumerate(f, 1):
+            state["line"] = number
             if raw.startswith(";@MKR|"):
                 text = raw.strip()
                 m = re.match(r";@MKR\|TOOLPATH\|number=(\d+)\|.*?name=(.*)", text)
@@ -95,10 +91,9 @@ def read_job(path):
                     names[m[1]] = m[2]
                 m = re.match(r";@MKR\|TOOLPATH_START\|toolpath_number=(\d+)", text)
                 if m:
-                    end_cut()
-                    items.append(("name", names.get(m[1], "toolpath " + m[1])))
+                    yield "name", (m[1], names.get(m[1], "toolpath " + m[1])), state
                 else:
-                    header.append(text)
+                    yield "header", text, state
                 continue
             code = re.sub(r"\([^)]*\)", "", raw.split(";", 1)[0]).upper()
             if not code.strip():
@@ -106,6 +101,15 @@ def read_job(path):
             pairs = [(a, float(b)) for a, b in WORD.findall(code)]
             words = dict(pairs)
             gs = [v for a, v in pairs if a == "G"]
+            for a, v in pairs:
+                if a == "T":
+                    state["tool"] = f"{v:g}"
+                elif a == "S":
+                    state["speed"] = v
+                elif a == "M" and v in (3, 4, 5):
+                    state["spindle"] = None if v == 5 else f"M{v:g}"
+                elif a == "M" and v in (7, 8, 9):
+                    state["coolant"] = set() if v == 9 else state["coolant"] | {f"M{v:g}"}
             for g in gs:
                 if g in (0, 1, 2, 3):
                     motion = int(g)
@@ -116,12 +120,14 @@ def read_job(path):
                 elif g in (91, 18, 19) or 73 <= g <= 89 and g != 80 or 54 < g < 60:
                     raise JobError(f"line {number}: G{g:g} isn't supported")
             if any(g in (4, 10, 28, 30, 38, 53, 92) for g in gs):
-                end_cut()     # not part of the cut, e.g. the G28 at the end of every job
+                yield "break", None, state      # not part of the cut, e.g. the G28 at the end of every job
                 if 92 in gs or 10 in gs:
                     raise JobError(f"line {number}: the job moves its own origin")
                 continue
             if any(a in words for a in "AB"):
                 raise JobError(f"line {number}: 4th axis jobs aren't supported")
+            if "F" in words:
+                state["feed"] = words["F"] * scale
             if not any(a in words for a in "XYZIJ"):
                 continue
             if motion is None:
@@ -130,23 +136,49 @@ def read_job(path):
             nx = words["X"] * scale if "X" in words else x
             ny = words["Y"] * scale if "Y" in words else y
             nz = words["Z"] * scale if "Z" in words else z
+            points = [(nx, ny)]
+            if motion > 1 and x is not None and y is not None:
+                points = arc_points(x, y, nx, ny, {k: words[k] * scale for k in "IJR" if k in words}, motion == 2)
+            yield "move", (motion, (x, y, z), (nx, ny, nz), points), state
+            x, y, z = nx, ny, nz
+
+
+def read_job(path):
+    """Return (header lines, items). Items are ('path', [points]), ('hole', point), ('name', text)."""
+    header, items = [], []
+    at = None          # where the last move ended
+    line = []          # the cut being followed
+    plunged = False    # went down into the stock and hasn't moved sideways since
+
+    def end_cut():
+        nonlocal line, plunged
+        if len(line) > 1:
+            items.append(("path", line))
+        if plunged:
+            items.append(("hole", at))
+        line, plunged = [], False
+
+    for kind, value, _ in moves(path):
+        if kind == "header":
+            header.append(value)
+        elif kind == "name":
+            end_cut()
+            items.append(("name", value[1]))
+        elif kind == "break":
+            end_cut()
+        else:
+            motion, (x, y, z), (nx, ny, nz), points = value
             if motion == 0 or x is None or y is None:
                 if (nx, ny) != (x, y) or (nz is not None and z is not None and nz > z):
                     end_cut()
-            else:
-                arc = motion in (2, 3)
-                if (nx, ny) != (x, y) or arc:
-                    if not line:
-                        line = [(x, y)]
-                    if arc:
-                        ijr = {k: words[k] * scale for k in "IJR" if k in words}
-                        line += arc_points(x, y, nx, ny, ijr, motion == 2)
-                    else:
-                        line.append((nx, ny))
-                    plunged = False
-                elif nz is not None and nz < 0 and (z is None or nz < z):
-                    plunged = True
-            x, y, z = nx, ny, nz
+            elif (nx, ny) != (x, y) or motion > 1:
+                if not line:
+                    line = [(x, y)]
+                line += points
+                plunged = False
+            elif nz is not None and nz < 0 and (z is None or nz < z):
+                plunged = True
+            at = (nx, ny)
     end_cut()
     return header, items
 
@@ -312,7 +344,7 @@ def build_trace(items, every_pass=False, rapids=False, wait=True):
     return out, length, seconds, (min(xs), min(ys), max(xs), max(ys))
 
 
-def make_header(header, seconds):
+def make_header(header, seconds, tool="Probe laser", name="Laser trace"):
     """The job's own header, cut down to one toolpath with the probe as tool 0."""
     out, tool_done = [], False
     for text in header:
@@ -320,13 +352,13 @@ def make_header(header, seconds):
             continue
         if text.startswith(";@MKR|TOOL|"):
             if not tool_done:
-                out.append(re.sub(r"number=\d+(.*?)name=[^|]*", r"number=0\1name=Probe laser", text, count=1))
+                out.append(re.sub(r"number=\d+(.*?)name=[^|]*", rf"number=0\1name={tool}", text, count=1))
             tool_done = True
             continue
         if text.startswith(";@MKR|TIME|"):
             text = f";@MKR|TIME|seconds={seconds:.0f}"
         if text == ";@MKR|END":
-            out.append(";@MKR|TOOLPATH|number=1|tool_number=0|name=[T0]Laser trace")
+            out.append(f";@MKR|TOOLPATH|number=1|tool_number=0|name=[T0]{name}")
         out.append(text)
     if out:
         out += ["", "G90 G21", ";@MKR|TOOLPATH_START|toolpath_number=1", ""]

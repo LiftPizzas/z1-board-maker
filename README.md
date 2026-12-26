@@ -2,7 +2,8 @@
 
 Plans a board for the Makera Z1 CNC: arranges your SVG parts on a workpiece, picks bed holes for the screws or clamps,
 adds tabs, and saves one SVG or a Makera Studio project (`.mks`). It can also turn a finished job into a "laser trace",
-which follows the cutter's path with the probe's laser pointer so you can see where it will cut.
+which follows the cutter's path with the probe's laser pointer so you can see where it will cut. It can also cut single
+lines out of a job, and probe a workpiece that isn't flat so that a job follows its surface.
 
 ![The board layout tab](screenshot.png)
 
@@ -51,6 +52,31 @@ inside the rectangle; dragging up also takes the ones it touches.
 
 The laser follows the centre of the cutter, so the cut reaches half the cutter's diameter further out.
 Each line is traced once, however many depth passes it has, and the laser is off between cuts.
+
+## Cut lines
+Makera Studio only cuts closed loops. This tab takes single lines out of a job (`.nc`) and saves a new job that cuts
+each one back and forth: down a step, across, down a step, back, until it's at full depth. Draw the shape in Studio so
+that one of its sides runs where you want the cut, calculate and export it, then click that side here.
+
+A line keeps the job's zero, depth steps, tabs, feeds, cutter and spindle speed. Corners split a path into lines; a
+smooth curve counts as one. Each line is finished before the next one starts. Lines are cut as wide as the cutter, with
+material on both sides, which can be harder on the cutter than the last passes of a loop. Check the depth step it shows
+before running it: a finishing cut taken from a job goes down in as few steps as it did there.
+
+## Probe
+For a workpiece that isn't quite flat, or has a shape that Makera Studio's automatic levelling would miss. You choose
+where to probe, and it makes a copy of a job (`.nc`) that goes up and down with the surface.
+
+1. Open the job and click at least 3 points on solid material, spread round the cuts.
+2. Save the probe job and run it with the same X/Y zero the cutting job will have. The laser shows each point, and the
+   probe goes down when you press the main button. Point 1 is probed again at the end, which sets Z zero there and shows
+   whether anything moved.
+3. Read the heights. They come from Makera Studio's log, so Studio has to be on the same computer.
+4. Save the new job and run it with Z probe and automatic levelling turned off in Studio, without setting Z zero again.
+
+The surface passes through every point and bends as little as it can in between. Outside the points it's a guess. Every
+height in the job moves with it, so a cut that goes right through the workpiece goes less deep where the surface is high
+and deeper into the bed where it's low, compared with the original.
 
 ## How the Z1 does it
 From Makera's firmware source (github.com/MakeraInc/MakeraZ1Firmware) and a "scan margins" log:
