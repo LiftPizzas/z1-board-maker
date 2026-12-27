@@ -71,6 +71,9 @@ where to probe, and it makes a copy of a job (`.nc`) that goes up and down with 
 2. Save the probe job and run it with the same X/Y zero the cutting job will have. The laser shows each point, and the
    probe goes down when you press the main button. Point 1 is probed again at the end, which sets Z zero there and shows
    whether anything moved.
+   Without the wait at every point, you can choose how far it goes up in between: a low lift is much quicker on a flat
+   sheet, but the probe has to clear everything on the way, screws and clamps included. It then looks for the surface
+   down to 10 mm below the last point, and stops with an alarm if it isn't there.
 3. Read the heights. They come from Makera Studio's log, so Studio has to be on the same computer.
 4. Save the new job and run it with Z probe and automatic levelling turned off in Studio, without setting Z zero again.
 
@@ -88,6 +91,9 @@ From Makera's firmware source (github.com/MakeraInc/MakeraZ1Firmware) and a "sca
 - The laser commands act at once, without waiting for queued moves, hence the `M400` before them.
 - `M490.1` is the wait used for manual tool changes, ended by a short press of the main button. It doesn't hold
   up a playing file by itself; the `M495 X Y P1` ("go to path origin") after it does.
+- `M495 X Y O F` (probe a point) always goes up to the clearance height first. `G38.2` doesn't, but replies to a
+  playing job's lines are thrown away, so its reading never reaches Studio's log. `buffer G38.2 …` runs before the
+  job's next line and does get its reply through.
 - `M600` (pause) is no use here: the main button does nothing in that state, only Resume in the software.
 - `G53 G0 Z-3` is the clearance height from the machine's config. X/Y maximum is 1200 mm/min.
 

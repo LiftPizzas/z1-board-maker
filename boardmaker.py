@@ -746,6 +746,22 @@ class Window(QMainWindow):
         self.each_check = QCheckBox("Wait for the main button at every point, not just the first")
         self.each_check.setChecked(True)
         column.addWidget(self.each_check)
+        self.lift_box = QComboBox()
+        for mm in (1, 2, 5, 10, 15):
+            self.lift_box.addItem(f"{mm} mm", mm)
+        self.lift_box.addItem("Full height", None)
+        self.lift_box.setCurrentText("Full height")
+        self.lift_box.setToolTip("Waiting for the main button at every point always goes up to full height")
+        self.each_check.toggled.connect(lambda on: self.lift_box.setEnabled(not on))
+        self.lift_box.setEnabled(False)
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Go up between points by"))
+        row.addWidget(self.lift_box, 1)
+        column.addLayout(row)
+        note = QLabel("Anything in the way, such as a screw or clamp, has to be lower than that. Full height clears "
+                      "everything.")
+        note.setWordWrap(True)
+        column.addWidget(note)
         self.probe_button = QPushButton("Save probe job (.nc)…")
         self.probe_button.clicked.connect(self.save_probe)
         column.addWidget(self.probe_button)
@@ -1237,7 +1253,8 @@ class Window(QMainWindow):
     def save_probe(self):
         path = self.ask_save("Save the probe job", "probe points.nc", "Z1 job (*.nc)")
         if path and self.attempt(lambda: surface.write_probe(path, self.view.spots, self.each_check.isChecked(),
-                                                                         self.job[1] if self.job else ())):
+                                                                         self.job[1] if self.job else (),
+                                                                         self.lift_box.currentData())):
             self.view.heights = None         # they'd be from before
             self.view.update()
             self.report_probe()
@@ -1301,7 +1318,7 @@ class Window(QMainWindow):
                 "head": self.head_box, "reach": self.reach_box, "seconds": self.seconds_box}
 
     def saved_lists(self):
-        return {"angles": self.angle_box, "hold with": self.hold_box}
+        return {"angles": self.angle_box, "hold with": self.hold_box, "probe lift": self.lift_box}
 
     def saved_checks(self):
         return {"svg outline": self.outline_check, "svg holes": self.holes_check, "svg tabs": self.marks_check,

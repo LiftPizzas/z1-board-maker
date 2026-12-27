@@ -15,24 +15,41 @@ from makeprobe import JobError
 
 LOGS = os.path.join(os.environ.get("APPDATA", ""), "MakeraStudio", "logs", "*.txt")
 SAME_PLACE = 0.05     # mm; readings this close to where a spot should be are of that spot
+DEEPER = 10           # mm; after a low lift, how far below the last point to look for the surface
 PIECE = 5             # mm; long cuts are split into pieces this long, so they can bend with the surface
 MARK = "; Follows the probed surface"
 READING = re.compile(r"\](\d\d:\d\d):\d\d.*\[PRB:([-\d.]+),([-\d.]+),([-\d.]+):1\]")
 
 
-def write_probe(path, spots, wait_each=True, header=()):
-    """Write the job that probes these (x, y) spots. The header is the cutting job's; it tells Studio that tool 0 is the probe."""
+def write_probe(path, spots, wait_each=True, header=(), lift=None):
+    """Write the job that probes these (x, y) spots. The header is the cutting job's; it tells Studio that tool 0 is the probe.
+
+    The probe goes up by lift mm between spots, or to full height if that's None or it waits at each spot.
+    """
     if len(spots) < 3:
         raise JobError("pick at least 3 points")
-    out = makeprobe.make_header(header, 20 * (len(spots) + 1), "Probe", "Probe points")
+    if wait_each:
+        lift = None                                # the wait goes up to full height by itself
+    each = 7 + lift / 8 if lift else 20            # seconds
+    out = makeprobe.make_header(header, 20 + each * len(spots), "Probe", "Probe points")
     out += ["; Load the probe (skipped if it's already in)", "T0 M6", "; Forget any auto-level heights", "M370"]
     for n, (x, y) in enumerate([*spots, spots[0]], 1):
         again = n > len(spots)
-        out += ["; Point 1 again, which sets Z zero there" if again else f"; Point {n}",
-                "G90 G21", f"G53 G0 Z{makeprobe.CLEARANCE_Z:g}", f"G0 X{x:.3f} Y{y:.3f}"]
+        out.append("; Point 1 again, which sets Z zero there" if again else f"; Point {n}")
+        if lift and n > 1:
+            # The same touches as M495, without going up to full height first. Studio only hears about a touch that's
+            # sent through "buffer".
+            out += ["G90 G21", f"G0 X{x:.3f} Y{y:.3f}", f"buffer G38.2 Z-{lift + DEEPER:g} F500", "G91 G0 Z1",
+                    "buffer G38.2 Z-2 F100"]
+            out += ["G10 L20 P0 Z0"] if again else []
+            out.append(f"G91 G0 Z{lift:g}")
+            continue
+        out += ["G90 G21", f"G53 G0 Z{makeprobe.CLEARANCE_Z:g}", f"G0 X{x:.3f} Y{y:.3f}"]
         if n == 1 or wait_each and not again:
             out += ["M400", "M494.1", "; Wait for the main button", "M490.1", f"M495 X{x:.3f} Y{y:.3f} P1"]
         out.append(f"M495 X{x:.3f} Y{y:.3f} O0 F0")
+        if lift:
+            out += ["M494.1"] + ([f"G91 G0 Z{lift - 1:g}"] if lift > 1 else [])      # M495 has gone up 1 already
     out += ["G90 G21", "M494.2", "G28", "M02"]
     with open(path, "w", encoding="utf-8", newline="\n") as f:
         f.write("\n".join(out) + "\n")
