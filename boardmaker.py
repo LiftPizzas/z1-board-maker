@@ -729,7 +729,7 @@ class Window(QMainWindow):
         note = QLabel("For a workpiece that isn't quite flat: measures its height at points you choose, then makes a copy of "
                       "a job that goes up and down with it.\n\n"
                       "1. Open the job (.nc) and click where to probe, away from holes and edges. Click a point again to "
-                      "remove it. Spread them round the cuts; the height in between is worked out from them.")
+                      "remove it. Put them near the corners of the cuts; the height in between is worked out from them.")
         note.setWordWrap(True)
         column.addWidget(note)
         self.no_spots_button = QPushButton("Remove all points")
@@ -762,7 +762,7 @@ class Window(QMainWindow):
                       "everything.")
         note.setWordWrap(True)
         column.addWidget(note)
-        self.probe_button = QPushButton("Save probe job (.nc)…")
+        self.probe_button = QPushButton()
         self.probe_button.clicked.connect(self.save_probe)
         column.addWidget(self.probe_button)
         note = QLabel("3. When it has finished:")
@@ -777,9 +777,12 @@ class Window(QMainWindow):
                       "again: the probe job has set it at point 1.")
         note.setWordWrap(True)
         column.addWidget(note)
-        self.follow_button = QPushButton("Save job that follows the surface (.nc)…")
+        self.follow_button = QPushButton()
         self.follow_button.clicked.connect(self.save_follow)
         column.addWidget(self.follow_button)
+        self.saved = {}                      # button: (the file it saved, what that was made from)
+        self.each_check.toggled.connect(self.name_buttons)
+        self.lift_box.currentIndexChanged.connect(self.name_buttons)
         column.addStretch(1)
         return page
 
@@ -1219,7 +1222,27 @@ class Window(QMainWindow):
         self.view.update()
         self.report_probe()
 
+    def made_from(self, button):
+        spots = [tuple(p) for p in self.view.spots]
+        if button is self.probe_button:
+            return spots, self.each_check.isChecked(), self.lift_box.currentData()
+        return spots, self.job_file, None if self.view.heights is None else list(self.view.heights)
+
+    def name_buttons(self):
+        """Shows which file each button saved, until something changes that would make it a different one."""
+        for button, name, plain in ((self.probe_button, "Probe job", "Save probe job (.nc)…"),
+                                    (self.follow_button, "Job", "Save job that follows the surface (.nc)…")):
+            path, made_from = self.saved.get(button, (None, None))
+            if path and made_from == self.made_from(button):
+                file = os.path.basename(path).replace("&", "&&")       # one & would underline the next letter
+                button.setText(f"✔ {name} saved to disk:\n{file}")
+                button.setToolTip(f"{path}\nClick to save it again")
+            else:
+                button.setText(plain)
+                button.setToolTip("")
+
     def report_probe(self):
+        self.name_buttons()
         spots, stock = self.view.spots, self.view.stock
         self.no_spots_button.setEnabled(bool(spots))
         for button in (self.probe_button, self.heights_button):
@@ -1231,6 +1254,11 @@ class Window(QMainWindow):
         outside = [str(i) for i, p in enumerate(spots, 1) if stock and not all(0 <= a <= b for a, b in zip(p, stock))]
         if outside:
             text += f"\n⚠ Outside the workpiece: {', '.join(outside)}."
+        cuts = [p for kind, v in self.job[2] if kind in ("path", "hole") for p in (v if kind == "path" else [v])] if self.job else []
+        close = surface.too_close(spots, cuts) if len(spots) > 2 and cuts else None
+        if close:
+            text += (f"\n⚠ Too close together: one way they only cover {close[0]:.0f} mm, but the cuts cover {close[1]:.0f} mm. "
+                     "Put some near the corners of the cuts, or a tilt that way won't be measured properly.")
         self.spots_info.setText(text)
         self.follow_button.setEnabled(False)
         if self.view.heights is None:
@@ -1255,10 +1283,10 @@ class Window(QMainWindow):
         if path and self.attempt(lambda: surface.write_probe(path, self.view.spots, self.each_check.isChecked(),
                                                                          self.job[1] if self.job else (),
                                                                          self.lift_box.currentData())):
+            self.saved[self.probe_button] = path, self.made_from(self.probe_button)
             self.view.heights = None         # they'd be from before
             self.view.update()
             self.report_probe()
-            self.heights_info.setText(f"Saved {os.path.basename(path)}.")
 
     def read_heights(self):
         self.view.heights = None
@@ -1280,10 +1308,15 @@ class Window(QMainWindow):
         path = self.ask_save("Save the job that follows the surface", self.job[0] + "_SURFACE.nc", "Z1 job (*.nc)")
         if not path or not self.attempt(lambda: surface.write(path, lines)):
             return
+        self.saved[self.follow_button] = path, self.made_from(self.follow_button)
+        self.name_buttons()
         up = shape(cuts)
         text = (f"Saved {os.path.basename(path)}. Along the cuts the surface goes from {up.min():+.2f} to {up.max():+.2f} mm. "
                 "Cuts right through the workpiece go up and down with it too, so check they still go deep enough, and not "
                 "too deep into the bed.")
+        if shape.line is not None:
+            text += ("\n⚠ The points are nearly in a line, so the surface is taken as level across it. If it might tilt that "
+                     "way, probe some points to the sides too.")
         spots, cuts = np.array(self.view.spots), np.array(cuts)
         beyond = max((spots.min(0) - cuts.min(0)).max(), (cuts.max(0) - spots.max(0)).max())
         if beyond > 20:

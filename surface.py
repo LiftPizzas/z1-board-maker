@@ -16,6 +16,8 @@ from makeprobe import JobError
 LOGS = os.path.join(os.environ.get("APPDATA", ""), "MakeraStudio", "logs", "*.txt")
 SAME_PLACE = 0.05     # mm; readings this close to where a spot should be are of that spot
 DEEPER = 10           # mm; after a low lift, how far below the last point to look for the surface
+IN_LINE = 0.1         # points spread less than this much of their length to the sides count as one line
+STRAY = 0.3           # mm; how far the surface may always go beyond the probed heights
 PIECE = 5             # mm; long cuts are split into pieces this long, so they can bend with the surface
 MARK = "; Follows the probed surface"
 # T1 M6 does nothing if the machine has been told that tool 1 is in already, which Studio can do without measuring it.
@@ -95,18 +97,43 @@ def read_heights(spots):
                    "to the end from Studio on this computer, then try again")
 
 
+def spread(spots):
+    """The way the points are most spread and the way across that, and how far apart they are each way."""
+    p = np.array(spots, float)
+    ways = np.linalg.svd(p - p.mean(0))[2]
+    return ways, np.ptp(p @ ways.T, axis=0)
+
+
+def too_close(spots, cuts):
+    """(how far apart the points are, how far apart the cuts are) in the worst direction, if it's under half; or None."""
+    ways, sizes = spread(spots)
+    wide = np.ptp(np.array(cuts, float) @ ways.T, axis=0)
+    worst = np.argmin(sizes / np.maximum(wide, 1))
+    return (sizes[worst], wide[worst]) if sizes[worst] < wide[worst] / 2 else None
+
+
 class Surface:
-    """A smooth surface through the probed heights: bends as little as it can, like a thin sheet of metal."""
+    """A smooth surface through the probed heights: bends as little as it can, like a thin sheet of metal.
+
+    Points nearly in a line say nothing about the slope across it, so there it's taken as level.
+    """
 
     def __init__(self, spots, heights):
         self.spots = np.array(spots, float)
         self.middle = self.spots.mean(0)
+        self.heights = np.array(heights, float)
+        ways, (length, width) = spread(self.spots)
+        self.line = ways[0] if width < IN_LINE * length else None
+        self.spots = self.onto_line(self.spots)
         n = len(self.spots)
         a = np.zeros((n + 3, n + 3))
         a[:n, :n] = self.bend(self.spots)
         a[:n, n:] = self.flat(self.spots)
         a[n:, :n] = a[:n, n:].T
         self.weights = np.linalg.lstsq(a, np.concatenate([heights, np.zeros(3)]), rcond=1e-10)[0]
+
+    def onto_line(self, p):
+        return p if self.line is None else self.middle + np.outer((p - self.middle) @ self.line, self.line)
 
     def bend(self, p):
         r2 = ((p[:, None] - self.spots) ** 2).sum(2) / 1e4
@@ -116,7 +143,7 @@ class Surface:
         return np.column_stack([np.ones(len(p)), (p - self.middle) / 100])
 
     def __call__(self, points):
-        p = np.array(points, float).reshape(-1, 2)
+        p = self.onto_line(np.array(points, float).reshape(-1, 2))
         n, out = len(self.spots), []
         for i in range(0, len(p), 20000):          # a big job would take too much memory in one go
             part = p[i:i + 20000]
@@ -186,6 +213,11 @@ def follow(path, surface):
             first, feed = [], []
     if not cuts:
         raise JobError("found no cuts in this file")
+    up, low, high = surface(cuts), surface.heights.min(), surface.heights.max()
+    room = max(STRAY, high - low)
+    if up.min() < low - room or up.max() > high + room:
+        raise JobError(f"the points don't say enough about the surface under the cuts. They measured {low:+.2f} to {high:+.2f} mm, "
+                       f"but it would come out at {up.min():+.2f} to {up.max():+.2f}. Probe nearer the corners of the cuts")
     ups = iter(surface(places))
     return [l if isinstance(l, str) else f"{l[0]}{l[1] + next(ups):.3f}{l[2]}" for l in out], cuts
 

@@ -67,7 +67,8 @@ before running it: a finishing cut taken from a job goes down in as few steps as
 For a workpiece that isn't quite flat, or has a shape that Makera Studio's automatic levelling would miss. You choose
 where to probe, and it makes a copy of a job (`.nc`) that goes up and down with the surface.
 
-1. Open the job and click at least 3 points on solid material, spread round the cuts.
+1. Open the job and click at least 3 points on solid material, near the corners of the cuts. It warns you if they cover
+   less than half of the cuts' length or width.
 2. Save the probe job and run it with the same X/Y zero the cutting job will have. The laser shows each point, and the
    probe goes down when you press the main button. Point 1 is probed again at the end, which sets Z zero there and shows
    whether anything moved.
@@ -78,7 +79,9 @@ where to probe, and it makes a copy of a job (`.nc`) that goes up and down with 
 4. Save the new job and run it with Z probe and automatic levelling turned off in Studio, without setting Z zero again.
    It always stops for the cutter and measures it, even if Studio says it's already in.
 
-The surface passes through every point and bends as little as it can in between. Outside the points it's a guess. Every
+The surface passes through every point and bends as little as it can in between. Outside the points it's a guess, so
+probe near the corners of the cuts. Points nearly in a line can't show a tilt across it, so it's taken as level that
+way. The job isn't saved if the surface goes far beyond the heights that were measured. Every
 height in the job moves with it, so a cut that goes right through the workpiece goes less deep where the surface is high
 and deeper into the bed where it's low, compared with the original.
 
