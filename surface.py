@@ -18,6 +18,8 @@ SAME_PLACE = 0.05     # mm; readings this close to where a spot should be are of
 DEEPER = 10           # mm; after a low lift, how far below the last point to look for the surface
 PIECE = 5             # mm; long cuts are split into pieces this long, so they can bend with the surface
 MARK = "; Follows the probed surface"
+# T1 M6 does nothing if the machine has been told that tool 1 is in already, which Studio can do without measuring it.
+MEASURE = ["; Forget which tool is in, so the next line always measures the cutter", "M493.2 T-1"]
 READING = re.compile(r"\](\d\d:\d\d):\d\d.*\[PRB:([-\d.]+),([-\d.]+),([-\d.]+):1\]")
 
 
@@ -137,7 +139,7 @@ def follow(path, surface):
             found[state["line"]] = value
 
     # Moves are kept as (what goes before the height, height, what goes after) until all are worked out together.
-    out, places, started, known = [], [], False, False       # known: whether the job has said how high the cutter is
+    out, places, started, measured, known = [], [], False, False, False       # known: whether the job has said how high the cutter is
     for number, raw in enumerate(lines, 1):
         code = re.sub(r"\([^)]*\)", "", raw.split(";", 1)[0]).upper()
         words = makeprobe.WORD.findall(code)
@@ -146,6 +148,9 @@ def follow(path, surface):
             started = True
         if any(a == "G" and float(v) == 20 for a, v in words):
             raise JobError(f"line {number}: jobs in inches aren't supported")
+        if not measured and ("M", 6) in [(a, float(v)) for a, v in words]:
+            out += MEASURE
+            measured = True
         if number not in found:
             out.append(raw)
             if any(a == "M" and float(v) == 6 or a == "G" and float(v) in (28, 30, 53) for a, v in words):

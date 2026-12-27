@@ -76,6 +76,7 @@ where to probe, and it makes a copy of a job (`.nc`) that goes up and down with 
    down to 10 mm below the last point, and stops with an alarm if it isn't there.
 3. Read the heights. They come from Makera Studio's log, so Studio has to be on the same computer.
 4. Save the new job and run it with Z probe and automatic levelling turned off in Studio, without setting Z zero again.
+   It always stops for the cutter and measures it, even if Studio says it's already in.
 
 The surface passes through every point and bends as little as it can in between. Outside the points it's a guess. Every
 height in the job moves with it, so a cut that goes right through the workpiece goes less deep where the surface is high
@@ -94,6 +95,8 @@ From Makera's firmware source (github.com/MakeraInc/MakeraZ1Firmware) and a "sca
 - `M495 X Y O F` (probe a point) always goes up to the clearance height first. `G38.2` doesn't, but replies to a
   playing job's lines are thrown away, so its reading never reaches Studio's log. `buffer G38.2 …` runs before the
   job's next line and does get its reply through.
+- `T1 M6` does nothing, not even measure, if the machine thinks tool 1 is in. Studio's tool question can tell it so
+  (`M493.2 T1`) for a cutter that was never measured. `M493.2 T-1` makes it forget.
 - `M600` (pause) is no use here: the main button does nothing in that state, only Resume in the software.
 - `G53 G0 Z-3` is the clearance height from the machine's config. X/Y maximum is 1200 mm/min.
 
