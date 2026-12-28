@@ -5,6 +5,7 @@ import math
 import os
 import re
 import sys
+import time
 
 import numpy as np
 from PySide6.QtCore import QBuffer, QPointF, QRectF, Qt, QThread, Signal
@@ -20,6 +21,7 @@ import makeprobe
 import mks
 import shapes
 import surface
+import z1
 
 FROZEN = getattr(sys, "frozen", False)
 PROGRAM = sys.executable if FROZEN else os.path.abspath(__file__)
@@ -571,6 +573,118 @@ class MachineDialog(QDialog):
         self.buttons.button(QDialogButtonBox.Ok).setEnabled(good)
 
 
+class Measuring(QThread):
+    """Measures the points on the machine, so the window doesn't freeze meanwhile."""
+    said = Signal(str, bool)
+    done = Signal(object, str)          # (heights, drift) or None, what went wrong
+
+    def __init__(self, parent, spots, wait_each, lift):
+        super().__init__(parent)
+        self.settings, self.machine, self.stopping = (spots, wait_each, lift), None, False
+
+    def stop(self):
+        self.stopping = True
+        if self.machine:
+            self.machine.stopping = True
+
+    def go_on(self):
+        self.machine.answered = True
+
+    def run(self):
+        result, trouble = None, ""
+        try:
+            self.said.emit("Looking for the Z1…", False)
+            address = z1.find()
+            if not address:
+                raise z1.Missed("couldn't find the Z1. Check that it's on, and on the same WiFi as this computer")
+            self.machine = z1.Z1(address, say=self.said.emit)
+            self.machine.stopping |= self.stopping
+            result = self.machine.measure(*self.settings)
+        except z1.Stopped:
+            trouble = "you pressed Stop. Nothing has moved"
+        except z1.Trouble as e:
+            trouble = str(e)
+        except OSError as e:
+            trouble = (f"the connection to the Z1 failed ({e}). If it was moving, it finishes that move and stays there. "
+                       "Look at it, and raise the head from Studio before moving sideways: the probe may be touching the "
+                       "workpiece") if self.machine else f"couldn't connect to the Z1 ({e})"
+        except Exception as e:             # shown to the user, rather than a window that never ends
+            trouble = f"{type(e).__name__}: {e}. Look at the Z1 before doing anything else"
+            if self.machine:
+                try:
+                    self.machine.halt()
+                except OSError:
+                    pass
+        if self.machine:
+            self.machine.close()
+        self.done.emit(result, trouble)
+
+
+class MeasureDialog(QDialog):
+    """Says what will happen, then follows the measuring. `result_` is (heights, drift) once it has worked."""
+
+    def __init__(self, parent, spots, wait_each, lift):
+        super().__init__(parent)
+        self.setWindowTitle(f"Measure - {os.path.basename(PROGRAM)}")
+        self.setMinimumWidth(480)
+        self.result_ = None
+        each = 25 if wait_each or lift is None else 8 + lift / 8
+        between = "to full height" if wait_each or lift is None else f"{lift} mm"
+        self.text = QLabel(
+            f"This moves the Z1. It stops for you to put the probe in, then probes {len(spots)} points and the first one "
+            f"again, going up {between} in between. That takes about {max(1, round((60 + each * (len(spots) + 1)) / 60))} "
+            "minutes, plus the time it waits for you. At the end it sets the job's Z zero at point 1.\n\n"
+            "• The job's X and Y zero have to be set already.\n"
+            "• Stay at the machine, with your hand near its stop button.\n"
+            "• Don't use Studio's or the phone's controls until it has finished.")
+        self.text.setWordWrap(True)
+        self.go_button, self.stop_button = QPushButton("Start"), QPushButton("Cancel")
+        self.go_button.clicked.connect(self.go)
+        self.stop_button.clicked.connect(self.reject)
+        for button in (self.go_button, self.stop_button):
+            button.setAutoDefault(False)     # so a stray Enter doesn't start anything
+            button.setMinimumHeight(40)
+        column, row = QVBoxLayout(self), QHBoxLayout()
+        column.addWidget(self.text, 1)
+        row.addWidget(self.go_button)
+        row.addWidget(self.stop_button)
+        column.addLayout(row)
+        self.worker = Measuring(self, spots, wait_each, lift)
+        self.worker.said.connect(self.show_step)
+        self.worker.done.connect(self.finish)
+
+    def go(self):
+        self.go_button.setEnabled(False)
+        if self.worker.isRunning():
+            self.worker.go_on()
+        else:
+            self.go_button.setText("Continue")
+            self.stop_button.setText("STOP")
+            self.worker.start()
+
+    def show_step(self, text, asking):
+        self.text.setText(text + ("\n\nThen press the main button on the Z1, or Continue here." if asking else ""))
+        self.go_button.setEnabled(asking)
+
+    def reject(self):                        # Stop, Esc and the window's X all come here
+        if self.worker.isRunning():
+            self.text.setText("Stopping…")
+            self.go_button.setEnabled(False)
+            self.worker.stop()
+        else:
+            super().reject()
+
+    def finish(self, result, trouble):
+        self.worker.wait()
+        if result:
+            self.result_ = result
+            self.accept()
+            return
+        self.text.setText(f"⚠ Not measured: {trouble}.")
+        self.go_button.hide()
+        self.stop_button.setText("Close")
+
+
 class Window(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -834,8 +948,8 @@ class Window(QMainWindow):
         self.spots_info.setWordWrap(True)
         self.spots_info.setTextInteractionFlags(Qt.TextSelectableByMouse)
         column.addWidget(self.spots_info)
-        note = QLabel("2. Set the job's X and Y zero as usual, then run this from Makera Studio. The laser shows each point "
-                      "before the probe goes down.")
+        note = QLabel("2. Set the job's X and Y zero as usual, then measure. The laser shows each point before the probe goes "
+                      "down.")
         note.setWordWrap(True)
         column.addWidget(note)
         self.each_check = QCheckBox("Wait for the main button at every point, not just the first")
@@ -857,11 +971,15 @@ class Window(QMainWindow):
                       "everything.")
         note.setWordWrap(True)
         column.addWidget(note)
+        self.measure_button = QPushButton("Measure on the Z1 now…")
+        self.measure_button.clicked.connect(self.measure)
+        column.addWidget(self.measure_button)
+        note = QLabel("Or do it from Makera Studio: save this job, run it, and read the heights when it has finished.")
+        note.setWordWrap(True)
+        column.addWidget(note)
         self.probe_button = QPushButton()
         self.probe_button.clicked.connect(self.save_probe)
         column.addWidget(self.probe_button)
-        note = QLabel("3. When it has finished:")
-        column.addWidget(note)
         self.heights_button = QPushButton("Read the heights from Studio's log")
         self.heights_button.clicked.connect(self.read_heights)
         column.addWidget(self.heights_button)
@@ -876,8 +994,8 @@ class Window(QMainWindow):
         for check in (self.map_check, self.grey_check):
             check.toggled.connect(self.show_map)
             column.addWidget(check)
-        note = QLabel("4. Save the new job and run it with Z probe and auto-levelling turned off in Studio. Don't set Z zero "
-                      "again: the probe job has set it at point 1.")
+        note = QLabel("3. Save the new job and run it with Z probe and auto-levelling turned off in Studio. Don't set Z zero "
+                      "again: the measuring has set it at point 1.")
         note.setWordWrap(True)
         column.addWidget(note)
         self.follow_button = QPushButton()
@@ -1356,7 +1474,7 @@ class Window(QMainWindow):
         self.show_map()
         spots, stock = self.view.spots, self.view.stock
         self.no_spots_button.setEnabled(bool(spots))
-        for button in (self.probe_button, self.heights_button):
+        for button in (self.measure_button, self.probe_button, self.heights_button):
             button.setEnabled(len(spots) > 2)
         text = "   ".join(f"{i}: {x:g}, {y:g}" for i, (x, y) in enumerate(spots, 1))
         text = f"X, Y from the job's zero: {text}" if spots else "No points yet."
@@ -1398,6 +1516,17 @@ class Window(QMainWindow):
             self.view.heights = None         # they'd be from before
             self.view.update()
             self.report_probe()
+
+    def measure(self):
+        dialog = MeasureDialog(self, list(self.view.spots), self.each_check.isChecked(), self.lift_box.currentData())
+        dialog.exec()
+        if dialog.result_:
+            heights, drift = dialog.result_
+            self.view.heights, self.probed = np.array(heights), (time.strftime("%Y-%m-%d %H:%M"), drift, True)
+        elif dialog.worker.machine:
+            self.view.heights = None         # it may have got as far as moving Z zero
+        self.view.update()
+        self.report_probe()
 
     def read_heights(self):
         self.view.heights = None

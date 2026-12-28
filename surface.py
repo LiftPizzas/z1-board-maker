@@ -20,8 +20,6 @@ IN_LINE = 0.1         # points spread less than this much of their length to the
 STRAY = 0.3           # mm; how far the surface may always go beyond the probed heights
 PIECE = 5             # mm; long cuts are split into pieces this long, so they can bend with the surface
 MARK = "; Follows the probed surface"
-# T1 M6 does nothing if the machine has been told that tool 1 is in already, which Studio can do without measuring it.
-MEASURE = ["; Forget which tool is in, so the next line always measures the cutter", "M493.2 T-1"]
 READING = re.compile(r"\](\d\d:\d\d):\d\d.*\[PRB:([-\d.]+),([-\d.]+),([-\d.]+):1\]")
 
 
@@ -36,7 +34,7 @@ def write_probe(path, spots, wait_each=True, header=(), lift=None):
         lift = None                                # the wait goes up to full height by itself
     each = 7 + lift / 8 if lift else 20            # seconds
     out = makeprobe.make_header(header, 20 + each * len(spots), "Probe", "Probe points")
-    out += ["; Load the probe (skipped if it's already in)", "T0 M6", "; Forget any auto-level heights", "M370"]
+    out += [*makeprobe.CHECK_TOOL, "T0 M6", "; Forget any auto-level heights", "M370"]
     for n, (x, y) in enumerate([*spots, spots[0]], 1):
         again = n > len(spots)
         out.append("; Point 1 again, which sets Z zero there" if again else f"; Point {n}")
@@ -176,7 +174,7 @@ def follow(path, surface):
         if any(a == "G" and float(v) == 20 for a, v in words):
             raise JobError(f"line {number}: jobs in inches aren't supported")
         if not measured and ("M", 6) in [(a, float(v)) for a, v in words]:
-            out += MEASURE
+            out += makeprobe.CHECK_TOOL
             measured = True
         if number not in found:
             out.append(raw)

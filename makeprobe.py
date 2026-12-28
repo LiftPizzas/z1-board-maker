@@ -33,6 +33,11 @@ HOLE_SECONDS = 1      # how long to point at a drilled hole
 START_SECONDS = 3     # how long to point at the start of a path, or at a hole, if asked to pause
 RELIGHT_MM = 200      # re-send "laser on" this often, in case its timer switches it off
 
+# The Z1 only knows which tool it was last told is in, so a job can't trust it. T0 M6 or T1 M6 does nothing, not even
+# measure, if it thinks that tool is in already. This makes it forget, so it always stops for the tool to be changed or
+# checked, waits for the main button (or Studio), and measures it.
+CHECK_TOOL = ["; Always stop to check the tool, then measure it", "M493.2 T-1"]
+
 WORD = re.compile(r"([A-Z])\s*([-+]?(?:\d+\.?\d*|\.\d+))")
 
 
@@ -298,7 +303,7 @@ def build_trace(items, every_pass=False, rapids=False, wait=True, pause=True):
 
     pos = points[0]
     # Comments get lines of their own: the firmware cuts lines off at 63 characters.
-    out = ["; Load the probe (skipped if it's already in)",
+    out = [*CHECK_TOOL,
            "T0 M6",
            "; Go to the top and stay there",
            f"G53 G0 Z{CLEARANCE_Z:g}",

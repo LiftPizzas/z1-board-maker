@@ -7,7 +7,7 @@ import re
 from dataclasses import dataclass, field
 
 import makeprobe
-from makeprobe import JobError
+from makeprobe import CHECK_TOOL, JobError
 
 STRAIGHT = 0.008      # mm; how far points may stray and still count as one straight line (jobs are rounded to 0.01)
 SAME = 0.4            # mm; lines whose ends and middles are this close are depth passes of the same line
@@ -238,7 +238,7 @@ def build(lines):
                 out.append(f"G0 Z{max(t.safe, toolpath.safe):g}")
             out += ["", f";@MKR|TOOLPATH_START|toolpath_number={t.number}", ""]
             if t.tool != tool:
-                out.append(f"T{t.tool} M6")
+                out += [*CHECK_TOOL, f"T{t.tool} M6"]
             if on and on != t.coolant:
                 out.append("M9")
             if on != t.coolant:

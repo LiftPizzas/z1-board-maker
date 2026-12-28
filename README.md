@@ -42,6 +42,11 @@ Zero is the anchor (the inside corner of the front-left L-bracket) in the SVG: t
 In Makera Studio the toolpaths of a saved `.mks` still have to be calculated: one 2D Pocket for the shapes inside
 parts, one 2D Contour with tabs for the outlines. Screw holes are there as shapes, with no toolpath.
 
+## Checking the tool
+The Z1 can't tell which tool is in; it only remembers what it was last told. So every job saved here starts by stopping
+at the tool change position. Change the tool, or check that it's the right one, and press the main button (or confirm
+it in Studio). The machine then measures it.
+
 ## Laser trace
 Turns a job (`.nc`, or an `.mks` with calculated toolpaths) into an `.nc` that follows the cutter's path with the
 probe laser. `makeprobe.bat` does the same without a window: run it for the newest job Makera Studio exported, or drag
@@ -70,16 +75,17 @@ where to probe, and it makes a copy of a job (`.nc`) that goes up and down with 
 
 1. Open the job and click at least 3 points on solid material, near the corners of the cuts. It warns you if they cover
    less than half of the cuts' length or width.
-2. Save the probe job and run it with the same X/Y zero the cutting job will have. The laser shows each point, and the
-   probe goes down when you press the main button. Point 1 is probed again at the end, which sets Z zero there and shows
-   whether anything moved.
+2. Set the X/Y zero the cutting job will have, and press Measure. Board maker runs the Z1 over WiFi: it stops for you to
+   put the probe in, the laser shows each point, and the probe goes down when you press the machine's main button or
+   Continue. Stay at the machine. Makera Studio may be connected, but don't use its controls meanwhile. Point 1 is probed
+   again at the end, which sets Z zero there and shows whether anything moved.
    Without the wait at every point, you can choose how far it goes up in between: a low lift is much quicker on a flat
    sheet, but the probe has to clear everything on the way, screws and clamps included. It then looks for the surface
-   down to 10 mm below the last point, and stops with an alarm if it isn't there.
-3. Read the heights. They come from Makera Studio's log, so Studio has to be on the same computer. The picture then
-   shows the surface in colors, or black to white, so an odd reading is easy to see.
+   down to 10 mm below the last point, and stops if it isn't there.
+   Without the WiFi connection, save the probe job instead, run it from Makera Studio and read the heights. They come
+   from Studio's log, so Studio has to be on the same computer.
+3. The picture then shows the surface in colors, or black to white, so an odd reading is easy to see.
 4. Save the new job and run it with Z probe and automatic levelling turned off in Studio, without setting Z zero again.
-   It always stops for the cutter and measures it, even if Studio says it's already in.
 
 The surface passes through every point and bends as little as it can in between. Outside the points it's a guess, so
 probe near the corners of the cuts. Points nearly in a line can't show a tilt across it, so it's taken as level that
@@ -90,7 +96,8 @@ and deeper into the bed where it's low, compared with the original.
 ## How the Z1 does it
 From Makera's firmware source (github.com/MakeraInc/MakeraZ1Firmware) and a "scan margins" log:
 
-- `T0 M6` loads and calibrates the probe; it does nothing if tool 0 is already loaded. It ends with the laser off.
+- `T0 M6` stops for the probe to be put in, waits for the main button (state `Tool`; `M490.2` does the same over WiFi)
+  and calibrates it. It ends with the laser off. It does nothing if the machine thinks tool 0 is in.
 - `M494.1` laser on, `M494.2` off. `M494.0` (what scan margins uses) is also on, but starts a 300 s timer that
   switches it off. If that timer is already running from a margin scan, it still fires, so the trace
   re-sends `M494.1` as it goes.
