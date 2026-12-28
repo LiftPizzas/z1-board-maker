@@ -32,6 +32,9 @@ ERRORS = (shapes.ShapeError, mks.MksError, makeprobe.JobError, OSError)
 CLICK_REACH = 9        # pixels from a laser path that still count as on it
 SAME_PATH = 0.2        # mm; depth passes this close together are picked as one
 BOARD, TRACE, LINES, PROBE = range(4)       # the tabs
+RAINBOW = ["#7a00c8", "#3a20c8", "#1070ff", "#10b040", "#f8e000", "#ff8a00", "#e01010"]      # low to high
+GREYS = ["#000000", "#ffffff"]
+LEAST_RANGE = 0.1      # mm; the colours cover at least this much, so a flat sheet doesn't look hilly
 COLUMNS = ["Part", "Quantity", "Tabs", "Tab width", "Tab height"]
 
 
@@ -58,6 +61,39 @@ class Search(QThread):
             self.failed.emit(f"{type(e).__name__}: {e}")
 
 
+def colours(amounts, grey):
+    """Turn amounts from 0 (low) to 1 (high) into rows of red, green, blue."""
+    stops = np.array([QColor(c).getRgb()[:3] for c in (GREYS if grey else RAINBOW)])
+    at = np.linspace(0, 1, len(stops))
+    return np.stack([np.interp(amounts, at, s) for s in stops.T], axis=-1).round().astype(np.uint8)
+
+
+def picture_of(rgb):
+    h, w = rgb.shape[:2]
+    return QImage(np.ascontiguousarray(rgb).tobytes(), w, h, 3 * w, QImage.Format_RGB888).copy()
+
+
+class Legend(QWidget):
+    """Which colour is which height."""
+
+    def __init__(self):
+        super().__init__()
+        self.range, self.grey = None, False
+        self.setFixedHeight(34)
+
+    def paintEvent(self, _):
+        if not self.range:
+            return
+        g, w = QPainter(self), self.width()
+        g.drawImage(QRectF(0, 0, w, 14), picture_of(colours(np.linspace(0, 1, 256), self.grey)[None]))
+        g.setPen(QColor("#777"))
+        g.drawRect(QRectF(0, 0, w - 1, 14))
+        g.setPen(self.palette().windowText().color())
+        low, high = self.range
+        for where, z in ((Qt.AlignLeft, low), (Qt.AlignHCenter, (low + high) / 2), (Qt.AlignRight, high)):
+            g.drawText(QRectF(0, 16, w, 18), where, f"{z:+.2f} mm")
+
+
 class View(QWidget):
     """The picture of the board. Everything is drawn in mm from the workpiece's front-left corner."""
     hole_clicked = Signal(int)
@@ -72,6 +108,8 @@ class View(QWidget):
         self.empty = ""                      # what to say when there are none
         self.probing = False                 # clicks add and remove points to probe, not paths
         self.spots, self.heights = [], None  # those points, and what was measured there
+        self.map = None                      # the surface through them in colour: (picture, its low and high corners)
+        self.map_everywhere = self.map_grey = False
         self.low, self.high = np.zeros(2), np.ones(2) * 200          # what's in view; set when drawing
         self.zoom, self.pan, self.drag = 1.0, QPointF(0, 0), None
         self.box_from = self.box_to = None        # the selection rectangle's corners, while the button is down
@@ -188,6 +226,56 @@ class View(QWidget):
         self.heights = None
         self.spots_changed.emit()
         self.update()
+
+    def along_cuts(self):
+        """Points all along the paths, close together."""
+        a, b, _ = self.lines
+        n = np.ceil(np.hypot(*(b - a).T) / 3).astype(int) + 1
+        i = np.repeat(np.arange(len(a)), n)
+        t = (np.arange(len(i)) - np.repeat(np.cumsum(n) - n, n)) / np.repeat(np.maximum(n - 1, 1), n)
+        return a[i] + t[:, None] * (b - a)[i]
+
+    def show_map(self, grey, everywhere):
+        """Colour the surface through the measured heights. Returns the lowest and highest colour, or None."""
+        self.map, self.map_grey, self.map_everywhere, self.painted = None, grey, everywhere, None
+        self.update()
+        if self.heights is None or not self.lines:
+            return None
+        shape, cuts = surface.Surface(self.spots, self.heights), self.along_cuts()
+        corners = np.array([cuts.min(0) - 5, cuts.max(0) + 5, *([(0, 0), self.stock] if self.stock else [])], float)
+        low, high = corners.min(0), corners.max(0)
+        nx, ny = np.maximum((high - low) / (high - low).max() * 300, 2).astype(int)
+        x = low[0] + (np.arange(nx) + 0.5) / nx * (high - low)[0]
+        y = high[1] - (np.arange(ny) + 0.5) / ny * (high - low)[1]
+        z = shape(np.stack(np.meshgrid(x, y), axis=-1)).reshape(ny, nx)
+        seen = shape(cuts)
+        if everywhere:
+            seen = z[(y > 0) & (y < self.stock[1])][:, (x > 0) & (x < self.stock[0])] if self.stock else z
+        seen = np.append(seen, self.heights)
+        middle, half = (seen.min() + seen.max()) / 2, max(np.ptp(seen), LEAST_RANGE) / 2
+        self.map = picture_of(colours((z - middle) / half / 2 + 0.5, grey)), low, high
+        return middle - half, middle + half
+
+    def draw_map(self, g):
+        picture, low, high = self.map
+        g.save()
+        g.setRenderHint(QPainter.SmoothPixmapTransform)
+        if self.map_everywhere:
+            if self.stock:
+                g.setClipRect(self.box(0, 0, *self.stock))
+            g.drawImage(self.box(*low, *high), picture)
+        else:                                # a wide line along the cuts, filled with that part of the picture
+            band = QPixmap(g.device().size())
+            band.setDevicePixelRatio(g.device().devicePixelRatio())
+            band.fill(Qt.transparent)
+            with QPainter(band) as p:
+                p.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform)
+                self.draw_paths(p, self.shapes, QPen(QColor("#000"), 7, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+                p.setCompositionMode(QPainter.CompositionMode_SourceIn)
+                p.drawImage(self.box(*low, *high), picture)
+            self.draw_paths(g, self.shapes, QPen(QColor("#555"), 9, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+            g.drawPixmap(0, 0, band)
+        g.restore()
 
     def draw_spots(self, g):
         for i, p in enumerate(self.spots):
@@ -311,8 +399,13 @@ class View(QWidget):
             picture.fill(Qt.transparent)
             with QPainter(picture) as p:
                 p.setRenderHint(QPainter.Antialiasing)
+                coloured = self.probing and self.map
+                if coloured:
+                    self.draw_map(p)
                 self.draw_paths(p, self.off, QPen(QColor("#8b8576"), 1, Qt.DashLine))
-                self.draw_paths(p, self.shapes.keys() - self.off, QPen(QColor("#d01818"), 1.6))
+                if not coloured or self.map_everywhere:            # red wouldn't show up on the colours
+                    line = "#000" if coloured and not self.map_grey else "#d01818"
+                    self.draw_paths(p, self.shapes.keys() - self.off, QPen(QColor(line), 1.6))
             self.painted = (now, picture)
         g.drawPixmap(0, 0, self.painted[1])
         self.draw_paths(g, self.hot, QPen(QColor("#1070ff"), 4))
@@ -668,10 +761,12 @@ class Window(QMainWindow):
         note.setWordWrap(True)
         column.addWidget(note)
         self.wait_check = QCheckBox("Wait for the main button before starting")
+        self.pause_check = QCheckBox("Pause 3 seconds at the start of each path")
         self.passes_check = QCheckBox("Trace every depth pass, not just once")
         self.rapids_check = QCheckBox("Leave the laser on between cuts")
         self.wait_check.setChecked(True)
-        for check in (self.wait_check, self.passes_check, self.rapids_check):
+        self.pause_check.setChecked(True)
+        for check in (self.wait_check, self.pause_check, self.passes_check, self.rapids_check):
             check.toggled.connect(self.show_trace)
             column.addWidget(check)
         group = QGroupBox("Paths to trace")
@@ -773,6 +868,14 @@ class Window(QMainWindow):
         self.heights_info = QLabel()
         self.heights_info.setWordWrap(True)
         column.addWidget(self.heights_info)
+        self.legend = Legend()
+        column.addWidget(self.legend)
+        self.map_check = QCheckBox("Color the whole workpiece, not just along the cuts")
+        self.map_check.setChecked(True)
+        self.grey_check = QCheckBox("Black to white instead of colors")
+        for check in (self.map_check, self.grey_check):
+            check.toggled.connect(self.show_map)
+            column.addWidget(check)
         note = QLabel("4. Save the new job and run it with Z probe and auto-levelling turned off in Studio. Don't set Z zero "
                       "again: the probe job has set it at point 1.")
         note.setWordWrap(True)
@@ -1107,7 +1210,8 @@ class Window(QMainWindow):
 
     def trace_options(self):
         # The paths were planned when they were shown, so every one that's left has to be traced as it is.
-        return {"every_pass": True, "rapids": self.rapids_check.isChecked(), "wait": self.wait_check.isChecked()}
+        return {"every_pass": True, "rapids": self.rapids_check.isChecked(), "wait": self.wait_check.isChecked(),
+                "pause": self.pause_check.isChecked()}
 
     def show_job(self):
         {LINES: self.show_lines, PROBE: self.show_probe}.get(self.page, self.show_trace)()
@@ -1214,7 +1318,6 @@ class Window(QMainWindow):
         self.view.empty = "Open a job (.nc)"
         paths = makeprobe.plan_trace(self.job[2]) if self.job else None
         self.view.show_paths(paths, self.header_value("STOCK", "length", "width") if paths else None, False)
-        self.view.lines = None               # clicks pick points here, not paths
         self.report_probe()
 
     def clear_spots(self):
@@ -1241,8 +1344,16 @@ class Window(QMainWindow):
                 button.setText(plain)
                 button.setToolTip("")
 
+    def show_map(self):
+        self.legend.grey = self.grey_check.isChecked()
+        self.legend.range = self.view.show_map(self.legend.grey, self.map_check.isChecked())
+        for widget in (self.legend, self.map_check, self.grey_check):
+            widget.setVisible(self.legend.range is not None)
+        self.legend.update()
+
     def report_probe(self):
         self.name_buttons()
+        self.show_map()
         spots, stock = self.view.spots, self.view.stock
         self.no_spots_button.setEnabled(bool(spots))
         for button in (self.probe_button, self.heights_button):
@@ -1355,8 +1466,9 @@ class Window(QMainWindow):
 
     def saved_checks(self):
         return {"svg outline": self.outline_check, "svg holes": self.holes_check, "svg tabs": self.marks_check,
-                "trace wait": self.wait_check, "trace passes": self.passes_check, "trace rapids": self.rapids_check,
-                "probe wait": self.each_check}
+                "trace wait": self.wait_check, "trace pause": self.pause_check,
+                "trace passes": self.passes_check, "trace rapids": self.rapids_check,
+                "probe wait": self.each_check, "probe map everywhere": self.map_check, "probe map grey": self.grey_check}
 
     def load_settings(self):
         try:

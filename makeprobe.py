@@ -6,6 +6,7 @@
     --all      trace every depth pass, not just each line once
     --rapids   leave the laser on while moving between cuts
     --nowait   start without waiting for the main button
+    --nopause  don't point at the start of each path for 3 seconds first
 
 The trace never moves Z below the machine's clearance height and never starts the spindle.
 How the laser and button commands work on the Z1 is explained in README.md.
@@ -29,6 +30,7 @@ DROP_SLIVER = 0.5     # mm; ignore new bits this short in the middle of a traced
 SIMPLIFY = 0.02       # mm
 TINY = 0.2            # mm; a cut smaller than this is shown as a hole
 HOLE_SECONDS = 1      # how long to point at a drilled hole
+START_SECONDS = 3     # how long to point at the start of a path, or at a hole, if asked to pause
 RELIGHT_MM = 200      # re-send "laser on" this often, in case its timer switches it off
 
 WORD = re.compile(r"([A-Z])\s*([-+]?(?:\d+\.?\d*|\.\d+))")
@@ -286,7 +288,7 @@ def plan_trace(items, every_pass=False):
     return todo
 
 
-def build_trace(items, every_pass=False, rapids=False, wait=True):
+def build_trace(items, every_pass=False, rapids=False, wait=True, pause=True):
     """Return (G-code lines, trace length in mm, seconds, bounds)."""
     todo = plan_trace(items, every_pass)
     points = [p for k, v in todo if k != "name" for p in (v if k == "path" else [v])]
@@ -312,6 +314,7 @@ def build_trace(items, every_pass=False, rapids=False, wait=True):
 
     length = travel = since_on = 0.0
     seconds = 0.0
+    first = True
     for kind, value in todo:
         if kind == "name":
             out.append("; " + value)
@@ -326,9 +329,13 @@ def build_trace(items, every_pass=False, rapids=False, wait=True):
                 seconds += 0.3
             travel += gap
         pos = start
+        # A path that carries on from the last one, such as the next depth pass, doesn't need finding again.
+        stay = START_SECONDS if pause and (first or gap >= 1) else HOLE_SECONDS if kind == "hole" else 0
+        if stay:
+            out.append(f"G4 S{stay}")
+            seconds += stay
+        first = False
         if kind == "hole":
-            out.append(f"G4 S{HOLE_SECONDS}")
-            seconds += HOLE_SECONDS
             continue
         for p in value[1:]:
             out.append(f"G1 X{p[0]:.3f} Y{p[1]:.3f} F{FEED}")
@@ -391,7 +398,7 @@ def newest_job():
 
 def main(args):
     flags = {a for a in args if a.startswith("--")}
-    unknown = flags - {"--all", "--rapids", "--nowait"}
+    unknown = flags - {"--all", "--rapids", "--nowait", "--nopause"}
     if unknown:
         print("Unknown option:", *unknown)
         print(__doc__)
@@ -406,7 +413,8 @@ def main(args):
         print("Job:  ", job)
         try:
             out, length, seconds, b = convert(job, every_pass="--all" in flags,
-                                              rapids="--rapids" in flags, wait="--nowait" not in flags)
+                                              rapids="--rapids" in flags, wait="--nowait" not in flags,
+                                              pause="--nopause" not in flags)
         except (JobError, OSError) as e:
             print("Error:", e, "\n")
             failed = 1

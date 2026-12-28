@@ -51,7 +51,8 @@ In the window, click a path or drag a rectangle to leave paths out. Dragging dow
 inside the rectangle; dragging up also takes the ones it touches.
 
 The laser follows the centre of the cutter, so the cut reaches half the cutter's diameter further out.
-Each line is traced once, however many depth passes it has, and the laser is off between cuts.
+Each line is traced once, however many depth passes it has, and the laser is off between cuts. It points at the start
+of each path for 3 seconds before following it, so you have time to find it; a checkbox turns that off.
 
 ## Cut lines
 Makera Studio only cuts closed loops. This tab takes single lines out of a job (`.nc`) and saves a new job that cuts
@@ -75,7 +76,8 @@ where to probe, and it makes a copy of a job (`.nc`) that goes up and down with 
    Without the wait at every point, you can choose how far it goes up in between: a low lift is much quicker on a flat
    sheet, but the probe has to clear everything on the way, screws and clamps included. It then looks for the surface
    down to 10 mm below the last point, and stops with an alarm if it isn't there.
-3. Read the heights. They come from Makera Studio's log, so Studio has to be on the same computer.
+3. Read the heights. They come from Makera Studio's log, so Studio has to be on the same computer. The picture then
+   shows the surface in colors, or black to white, so an odd reading is easy to see.
 4. Save the new job and run it with Z probe and automatic levelling turned off in Studio, without setting Z zero again.
    It always stops for the cutter and measures it, even if Studio says it's already in.
 
